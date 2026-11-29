@@ -50,19 +50,34 @@ const measure = async (n) => {
   video.requestVideoFrameCallback(loop);
   const d = session.display, x = d.x + (d.w >> 1), y = d.y + (d.h >> 1);
   await wait(3000);   // let the stream and the browser's buffer settle
+  // Snapshot cumulative counters outside the timed click-to-frame interval.
+  const counters = async () => {
+    const report = await pc.getStats();
+    for (const v of report.values()) {
+      if (v.type === 'inbound-rtp' && v.kind === 'video') return v;
+    }
+    return {};
+  };
   const out = [];
   for (let i = 0; i < n; i++) {
     await wait(350 + Math.random() * 300);
+    const start = await counters();
     const before = bright(), t0 = performance.now();
     sendInput({ t: 'md', b: 0, x, y }); sendInput({ t: 'mu', b: 0, x, y });
-    out.push(await new Promise((done) => {
+    const timing = await new Promise((done) => {
       const timer = setTimeout(() => { onFrame = null; done(null); }, 3000);
       onFrame = (now, meta) => {
         if (bright() === before) return;
         clearTimeout(timer); onFrame = null;
         done({ received: meta.receiveTime ? meta.receiveTime - t0 : null, shown: meta.expectedDisplayTime - t0, callback: now - t0 });
       };
-    }));
+    });
+    const end = await counters();
+    const delta = {};
+    for (const key of ['framesDecoded', 'framesDropped', 'packetsLost', 'nackCount', 'pliCount', 'freezeCount', 'totalFreezesDuration']) {
+      if (start.id && start.id === end.id && Number.isFinite(start[key]) && Number.isFinite(end[key])) delta[key] = end[key] - start[key];
+    }
+    out.push({ timing, delta });
   }
   const report = await pc.getStats(); let v = {};
   report.forEach((s) => { if (s.type === 'inbound-rtp' && s.kind === 'video') v = s; });
@@ -111,14 +126,19 @@ try {
   const r = await cdp('Runtime.evaluate', { expression: `(${measure})(${samples})`, awaitPromise: true, returnByValue: true });
   const v = r.result?.result?.value;
   if (!v || v.error) throw new Error(v?.error || JSON.stringify(r.result?.exceptionDetails || r));
-  const ok = v.samples.filter(Boolean);
+  const ok = v.samples.map((s) => s.timing).filter(Boolean);
   const info = (await api('GET', '/v1/remote/sessions')).sessions[0] || {};
   console.log(`quality ${quality}  pipeline ${info.capture}/${info.encoder}  picture ${v.width}x${v.height}  ${Math.round(v.fps)} fps  decoder ${v.decoder || '?'} (hardware: ${v.powerEfficient})`);
   console.log(`samples ${ok.length}/${v.samples.length}  dropped ${v.dropped}  lost ${v.lost}  nack ${v.nack}  pli ${v.pli}  browser buffer ${v.jitterBufferMs} ms  decode ${v.decodeMs} ms`);
   console.log(`received  ${summary(ok.map((s) => s.received))}`);
   console.log(`shown     ${summary(ok.map((s) => s.shown))}`);
+  const slow = v.samples.filter((s) => !s.timing || s.timing.shown > 600);
+  console.log(`over 600 ms or no change within 3 s: ${slow.length}/${v.samples.length}; timeouts: ${v.samples.length - ok.length}; percentiles above cover completed samples`);
+  v.samples.forEach(({ timing, delta }, i) => {
+    if (!timing || timing.shown > 600) console.log(`sample ${i + 1}: ${timing ? Math.round(timing.shown) + ' ms shown' : 'timeout'}; receiver counter changes ${JSON.stringify(delta)}`);
+  });
   // Every sample in order, to see whether slow ones come in a pattern.
-  if (args.list) console.log('received, in order: ' + v.samples.map((s) => (s && s.received !== null ? Math.round(s.received) : 'x')).join(' '));
+  if (args.list) console.log('received, in order: ' + v.samples.map(({ timing }) => (timing && timing.received !== null ? Math.round(timing.received) : 'x')).join(' '));
   await cdp('Runtime.evaluate', { expression: 'release()' });
   await sleep(300);
 } catch (e) {

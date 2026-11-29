@@ -57,8 +57,8 @@ type Options struct {
 	// UDPPort carries the WebRTC media and data of every session; 0 picks a
 	// free port (tests).
 	UDPPort int
-	// IdleRelease ends a session that has sent no input for this long; 0
-	// never does.
+	// IdleRelease ends a session with neither input nor foreground viewing
+	// activity for this long; 0 never does.
 	IdleRelease time.Duration
 	Input       *input.Service
 	Screen      *screen.Service
