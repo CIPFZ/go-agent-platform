@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pion/ice/v4"
@@ -375,6 +376,59 @@ func TestIdleSessionIsReleased(t *testing.T) {
 		t.Fatal("the idle session was not released")
 	}
 	waitFor(t, "release", func() bool { return e.m.InUse() == nil })
+}
+
+func TestViewingKeepsSessionWithoutInput(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t, 10*time.Minute)
+		s := newSession(e.m, OpenRequest{Holder: "watcher"}, Params{})
+		s.state = "connected"
+		e.m.cur = s
+		go s.watch()
+		// More than the real default idle interval, without any fake keys
+		// or mouse movements. Static documents count as viewing too.
+		for range 21 {
+			s.onControl([]byte(`{"t":"viewing"}`))
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			if s.ctx.Err() != nil {
+				t.Fatal("active viewer was released")
+			}
+		}
+		if info := s.info(); info.LastInputAt != nil || info.KeyEvents != 0 || info.MouseEvents != 0 || len(e.in.calls()) != 0 {
+			t.Fatalf("viewing generated input: %+v", info)
+		}
+		// Background tabs may continue sending statistics, but those must
+		// not renew the lease after viewing heartbeats stop.
+		for range 11 {
+			s.onControl([]byte(`{"t":"stats","stats":{"fps":30}}`))
+			time.Sleep(time.Minute)
+		}
+		synctest.Wait()
+		if s.ctx.Err() == nil || e.m.InUse() != nil {
+			t.Fatal("background viewer was not released")
+		}
+		if got := <-e.events; got != "remote_close:idle" {
+			t.Fatalf("event = %q", got)
+		}
+	})
+}
+
+func TestViewingDoesNotPreventConnectTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t, 10*time.Minute)
+		s := newSession(e.m, OpenRequest{Holder: "watcher"}, Params{})
+		e.m.cur = s
+		go s.watch()
+		for range 25 {
+			s.onControl([]byte(`{"t":"viewing"}`))
+			time.Sleep(time.Second)
+		}
+		synctest.Wait()
+		if got := <-e.events; got != "remote_close:connect_timeout" {
+			t.Fatalf("event = %q", got)
+		}
+	})
 }
 
 func TestOpenValidates(t *testing.T) {

@@ -17,11 +17,9 @@
   #state.warn { color: var(--warn); }
   button, select { background: #232830; color: var(--text); border: 1px solid var(--line); border-radius: 5px; height: 26px; padding: 0 9px; font: inherit; cursor: pointer; }
   button:hover, select:hover { border-color: var(--accent); }
-  #stage { position: fixed; top: 36px; left: 0; right: 0; bottom: 0; display: flex; align-items: center; justify-content: center; overflow: auto; outline: none; }
+  #stage { position: fixed; top: 36px; left: 0; right: 0; bottom: 0; overflow: auto; outline: none; }
   body.hidebar #stage { top: 0; }
-  video { display: block; max-width: 100%; max-height: 100%; background: #000; user-select: none; -webkit-user-select: none; }
-  body.actual #stage { align-items: flex-start; justify-content: flex-start; }
-  body.actual video { max-width: none; max-height: none; }
+  video { display: block; background: #000; user-select: none; -webkit-user-select: none; }
   /* Holds the keyboard focus so a local input method can compose; its text is sent as typed text. */
   #ime { position: fixed; left: 8px; bottom: 8px; width: 2px; height: 20px; padding: 0; border: 0; outline: none; resize: none; opacity: 0; font-size: 16px; pointer-events: none; overflow: hidden; }
   #veil { position: fixed; inset: 36px 0 0 0; display: flex; align-items: center; justify-content: center; background: rgba(11, 13, 16, .86); z-index: 5; text-align: center; padding: 24px; }
@@ -50,6 +48,7 @@
   </select>
   <select id="quality" title="帧率与码率">
     <option value="30,0">30 帧 · 自动码率</option>
+    <option value="30,16000">30 帧 · 16 Mbps</option>
     <option value="60,0">60 帧 · 自动码率</option>
     <option value="60,16000">60 帧 · 16 Mbps</option>
     <option value="30,4000">30 帧 · 4 Mbps</option>
@@ -58,8 +57,12 @@
   <button id="clip" hidden title="远端复制了新的文字；点击后复制到本机剪贴板">复制远端剪贴板</button>
   <button id="sound" title="远端的声音">声音：关</button>
   <button id="macmap" hidden title="⌘ 键在远端当作 Ctrl 还是 Win 键"></button>
-  <button id="fit" title="适应窗口 / 原始大小">原始大小</button>
-  <button id="full" title="全屏。全屏时可捕获 Win、Alt+Tab、Esc 等系统键（需要先在 chrome://flags 里把本页地址标记为安全来源）">全屏</button>
+  <select id="fit" aria-label="画面显示" title="清晰优先避免放大；1:1 像素消除浏览器缩放，超出窗口时可滚动">
+    <option value="sharp">清晰优先</option>
+    <option value="fit">适应窗口</option>
+    <option value="pixel">1:1 像素</option>
+  </select>
+  <button id="full" title="全屏。未被浏览器捕获的组合键，可用“发送按键”菜单发送。">全屏</button>
   <button id="release" title="结束使用，让别人可以使用这台机器">释放</button>
 </div>
 <div id="stage"><video id="video" autoplay playsinline muted></video><audio id="audio" autoplay></audio><textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="键盘输入"></textarea></div>
@@ -79,10 +82,12 @@ let holder = (query.get('name') || store(localStorage, 'vmagent.holder') || '').
 let pc = null, chInput = null, chPointer = null, chControl = null;
 let session = null;          // result of POST /v1/remote/sessions
 let wanted = false;          // the user wants to be connected
-let retryTimer = 0, statsTimer = 0, status = {}, lastStats = null, cursorMsg = null;
+let retryTimer = 0, statsTimer = 0, viewingTimer = 0, status = {}, lastStats = null, cursorMsg = null;
 const down = new Set();      // KeyboardEvent.code values held on the remote side
 $('host').textContent = location.host;
 const saved = store(localStorage, 'vmagent.quality'); if (saved) $('quality').value = saved;
+const savedFit = store(localStorage, 'vmagent.fit');
+if (['sharp', 'fit', 'pixel'].includes(savedFit)) $('fit').value = savedFit;
 
 function show(html) { card.innerHTML = html; veil.hidden = false; }
 function hide() { veil.hidden = true; }
@@ -99,6 +104,7 @@ function askName() {
 
 function teardown() {
   clearInterval(statsTimer); statsTimer = 0;
+  clearInterval(viewingTimer); viewingTimer = 0;
   if (pc) { pc.onconnectionstatechange = null; try { pc.close(); } catch (e) {} }
   pc = chInput = chPointer = chControl = null; session = null; down.clear(); lastStats = null;
 }
@@ -151,6 +157,12 @@ async function connect() {
   chInput = pc.createDataChannel('input');
   chPointer = pc.createDataChannel('pointer', { ordered: false, maxRetransmits: 0 });
   chControl = pc.createDataChannel('control');
+  chControl.onopen = () => {
+    if (me !== pc) return;
+    reportViewing();
+    clearInterval(viewingTimer);
+    viewingTimer = setInterval(reportViewing, 1000);
+  };
   chControl.onmessage = (e) => onControl(JSON.parse(e.data));
   pc.ontrack = (e) => {
     // Show frames as soon as they are decoded instead of buffering for smoothness.
@@ -214,7 +226,7 @@ function onControl(m) {
     else hide();
   }
   else if (m.t === 'bye') {
-    const why = { idle: '长时间没有操作，使用权已自动释放。', released: '使用权已释放。', agent_shutdown: '远端服务正在重启。', video_failed: '远端无法采集画面。' }[m.reason];
+    const why = { idle: '长时间没有操作，且未在前台观看，使用权已自动释放。', released: '使用权已释放。', agent_shutdown: '远端服务正在重启。', video_failed: '远端无法采集画面。' }[m.reason];
     if (m.reason === 'replaced') return;
     if (m.reason === 'agent_shutdown' || m.reason === 'connection_lost') { setState('远端服务重启中，正在重连…', true); retry(3000); return; }
     wanted = false; teardown();
@@ -224,6 +236,32 @@ function onControl(m) {
 }
 
 // --- geometry: where the picture is on the page, and remote pixels per CSS pixel
+function layoutPicture() {
+  const w = video.videoWidth, h = video.videoHeight;
+  if (!w || !h) return;
+  const dpr = window.devicePixelRatio || 1, mode = $('fit').value;
+  const bounds = stage.getBoundingClientRect();
+  const fit = Math.min(stage.clientWidth / w, stage.clientHeight / h);
+  const k = mode === 'pixel' ? 1 / dpr : mode === 'fit' ? fit : Math.min(fit, 1 / dpr);
+  video.style.width = w * k + 'px'; video.style.height = h * k + 'px';
+  // Align the origin to the browser's device-pixel grid as well as the size.
+  const left = mode === 'pixel' ? 0 : Math.max(0, (stage.clientWidth - w * k) / 2);
+  const top = mode === 'pixel' ? 0 : Math.max(0, (stage.clientHeight - h * k) / 2);
+  video.style.marginLeft = Math.max(0, Math.round((bounds.left + left) * dpr) / dpr - bounds.left) + 'px';
+  video.style.marginTop = Math.max(0, Math.round((bounds.top + top) * dpr) / dpr - bounds.top) + 'px';
+  applyCursor();
+}
+new ResizeObserver(layoutPicture).observe(stage);
+video.addEventListener('resize', layoutPicture);
+window.addEventListener('resize', layoutPicture);
+// Moving between monitors can change DPR without changing CSS viewport size.
+function watchPixelRatio() {
+  matchMedia('(resolution: ' + (window.devicePixelRatio || 1) + 'dppx)').addEventListener('change', () => {
+    layoutPicture(); watchPixelRatio();
+  }, { once: true });
+}
+watchPixelRatio();
+
 function picture() {
   const r = video.getBoundingClientRect();
   const vw = video.videoWidth || (session && session.display.w) || 1, vh = video.videoHeight || (session && session.display.h) || 1;
@@ -266,6 +304,15 @@ function applyCursor() {
 }
 new ResizeObserver(applyCursor).observe(video);
 video.addEventListener('resize', applyCursor);
+
+// A visible playing desktop is in use even when no mouse or key is touched.
+// Background tabs stop renewing the lease; media traffic alone never renews it.
+function reportViewing() {
+  if (document.visibilityState !== 'visible' || !session || video.paused || video.readyState < 2) return;
+  if (chControl && chControl.readyState === 'open') chControl.send(JSON.stringify({ t: 'viewing' }));
+}
+document.addEventListener('visibilitychange', reportViewing);
+video.addEventListener('playing', reportViewing);
 
 // --- input
 function sendInput(m) { if (chInput && chInput.readyState === 'open') chInput.send(JSON.stringify(m)); }
@@ -401,7 +448,7 @@ $('keys').onchange = (e) => {
   focusInput();
 };
 $('quality').onchange = (e) => { store(localStorage, 'vmagent.quality', e.target.value); if (wanted) connect(); };
-$('fit').onclick = () => { const actual = document.body.classList.toggle('actual'); $('fit').textContent = actual ? '适应窗口' : '原始大小'; applyCursor(); focusInput(); };
+$('fit').onchange = () => { store(localStorage, 'vmagent.fit', $('fit').value); stage.scrollTo(0, 0); layoutPicture(); focusInput(); };
 $('full').onclick = async () => {
   if (document.fullscreenElement) { await document.exitFullscreen(); return; }
   await document.documentElement.requestFullscreen();
@@ -412,7 +459,7 @@ $('full').onclick = async () => {
 document.addEventListener('fullscreenchange', () => {
   document.body.classList.toggle('hidebar', !!document.fullscreenElement);
   if (!document.fullscreenElement && navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock();
-  setTimeout(applyCursor, 50);
+  setTimeout(layoutPicture, 50);
 });
 $('edge').addEventListener('pointerenter', () => $('bar').classList.add('show'));
 $('bar').addEventListener('pointerleave', () => $('bar').classList.remove('show'));
@@ -445,7 +492,8 @@ async function stats() {
     buffer_ms: emitted > 0 ? Math.round((v.jitterBufferDelay - prev.delay) / emitted * 1000) : 0, rtt_ms: rtt === null ? null : Math.round(rtt * 1000),
     audio_packets: au ? au.packetsReceived : 0, audio_level: au && au.audioLevel !== undefined ? Math.round(au.audioLevel * 1000) / 1000 : null };
   const capture = { dda: '桌面复制', gdi: 'GDI（无活动显示器，约 16 帧）', lock: '锁屏界面' }[status.capture] || status.capture || '';
-  setState(holder + ' · ' + (s.width || '?') + '×' + (s.height || '?') + ' · ' + Math.round(s.fps) + ' 帧 · ' + (s.kbps / 1000).toFixed(1) + ' Mbps' +
+  const pixelScale = Math.round(picture().k * (window.devicePixelRatio || 1) * 100);
+  setState(holder + ' · ' + (s.width || '?') + '×' + (s.height || '?') + ' · 像素 ' + pixelScale + '% · ' + Math.round(s.fps) + ' 帧 · ' + (s.kbps / 1000).toFixed(1) + ' Mbps' +
     (s.rtt_ms === null ? '' : ' · 往返 ' + s.rtt_ms + ' ms') + ' · 缓冲 ' + s.buffer_ms + ' ms' + (capture ? ' · ' + capture : '') + (status.encoder ? ' / ' + status.encoder : ''),
     status.capture === 'gdi');
   if (chControl && chControl.readyState === 'open') chControl.send(JSON.stringify({ t: 'stats', stats: s }));

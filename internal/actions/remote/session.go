@@ -65,14 +65,15 @@ type session struct {
 	events chan message
 	done   chan struct{}
 
-	mu        sync.Mutex
-	state     string
-	lastInput time.Time
-	status    Status
-	client    map[string]any
-	control   *webrtc.DataChannel
-	videoOn   bool
-	closeOnce sync.Once
+	mu         sync.Mutex
+	state      string
+	lastInput  time.Time
+	lastViewed time.Time
+	status     Status
+	client     map[string]any
+	control    *webrtc.DataChannel
+	videoOn    bool
+	closeOnce  sync.Once
 
 	// Owned by the input worker.
 	keys    map[string]input.Key
@@ -295,17 +296,33 @@ func (sp *splicer) apply(pkt *rtp.Packet, step uint32) {
 	sp.lastSeq, sp.lastTS = pkt.SequenceNumber, pkt.Timestamp
 }
 
-// audio forwards the desktop's sound. It is optional: when it cannot be
-// captured the session goes on without it.
+// audio forwards sound on the negotiated track. A capture that failed on
+// the lock screen gets another chance on the user's desktop.
 func (s *session) audio() {
-	err := s.m.aud.Run(s.ctx, func(pkt *rtp.Packet) {
-		s.audioSplice.apply(pkt, 480)
-		s.audioOn.Store(true)
-		_ = s.audioTrack.WriteRTP(pkt)
-	})
-	s.audioOn.Store(false)
-	if err != nil && s.ctx.Err() == nil {
+	for s.ctx.Err() == nil {
+		startedLocked := s.locked()
+		err := s.m.aud.Run(s.ctx, func(pkt *rtp.Packet) {
+			s.audioSplice.apply(pkt, 480)
+			s.audioOn.Store(true)
+			_ = s.audioTrack.WriteRTP(pkt)
+		})
+		s.audioOn.Store(false)
+		if err == nil || s.ctx.Err() != nil {
+			return
+		}
 		logf("session %s: audio: %v", s.id, err)
+		// The source has already tried to recover. Unlock can happen
+		// during those attempts or after the source gives up.
+		if !startedLocked && !s.locked() {
+			return
+		}
+		for s.locked() {
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
 	}
 }
 
@@ -368,6 +385,11 @@ func (s *session) onControl(data []byte) {
 		return
 	}
 	switch msg.T {
+	case "viewing":
+		// Watching is activity, but must not count as injected input.
+		s.mu.Lock()
+		s.lastViewed = s.m.o.Now()
+		s.mu.Unlock()
 	case "stats":
 		s.mu.Lock()
 		s.client = msg.Stats
@@ -716,7 +738,11 @@ func (s *session) watch() {
 		}
 		now := s.m.o.Now()
 		s.mu.Lock()
-		state, idle := s.state, now.Sub(s.lastInput)
+		lastActivity := s.lastInput
+		if s.lastViewed.After(lastActivity) {
+			lastActivity = s.lastViewed
+		}
+		state, idle := s.state, now.Sub(lastActivity)
 		s.mu.Unlock()
 		switch {
 		case state == "connecting" && now.Sub(s.started) > connectTimeout:
