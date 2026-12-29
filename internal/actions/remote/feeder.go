@@ -37,7 +37,7 @@ func newFeeder(c *candidate, p Params, cmd *exec.Cmd) (*feeder, error) {
 		return nil, err
 	}
 	cmd.Stdin = r
-	f := &feeder{pump: newPump(p.FPS, p.Keyframe, p.Interactive), grab: g, r: r, w: w}
+	f := &feeder{pump: newPump(p), grab: g, r: r, w: w}
 	f.ctx, f.cancel = context.WithCancel(context.Background())
 	return f, nil
 }

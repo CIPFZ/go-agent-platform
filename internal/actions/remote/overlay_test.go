@@ -98,6 +98,65 @@ func TestOverlayOrdersEarlyAndComposedImages(t *testing.T) {
 	}
 }
 
+func TestOverlayReportsWhatReallyChanged(t *testing.T) {
+	const w, h = 640, 480
+	a, b := newCanvas(w, h, 40), newCanvas(w, h, 40)
+	o := &overlay{pic: newNV12(w, h), margin: 4}
+	o.composed(a.pix, w*4, []image.Rectangle{image.Rect(0, 0, w, h)})
+	if c := o.take(true); !c.large || c.tiles != nil || len(c.rects) != 1 {
+		t.Fatalf("a whole new picture is %+v", c)
+	}
+	// Windows reports a line, a scroll bar and a status bar for one
+	// character; only the character and a digit differ.
+	char, digit := image.Rect(100, 50, 108, 62), image.Rect(500, 470, 506, 478)
+	b.fill(char, 200)
+	b.fill(digit, 90)
+	report := []image.Rectangle{image.Rect(10, 48, 600, 66), image.Rect(610, 0, 630, 460), image.Rect(0, 466, w, h)}
+	if !o.composed(b.pix, w*4, report) {
+		t.Fatal("the change is not reported")
+	}
+	c := o.take(true)
+	if c.large || len(c.tiles) != 2 || c.tiles[0].at != char || c.tiles[1].at != digit {
+		t.Fatalf("changes %v, want %v and %v", c.rects, char, digit)
+	}
+	if got := c.tiles[0].rgba().Pix[:4]; got[0] != 200 || got[3] != 255 {
+		t.Errorf("tile pixel %v", got)
+	}
+	if o.composed(b.pix, w*4, report) || len(o.take(true).rects) != 0 {
+		t.Error("the same image again counts as a change")
+	}
+	// While tiles are not wanted nothing is compared or cut out.
+	o.take(false)
+	if !o.composed(b.pix, w*4, report) {
+		t.Error("an image is compared although no tiles are wanted")
+	}
+	if c := o.take(true); !c.large || c.tiles != nil || len(c.rects) != 3 {
+		t.Errorf("without tiles: %+v", c)
+	}
+	// Changes add up until they are taken.
+	for i := range 8 {
+		b.fill(image.Rect(0, i*50, w, i*50+48), byte(100+i))
+		o.composed(b.pix, w*4, []image.Rectangle{image.Rect(0, i*50, w, i*50+48)})
+	}
+	if c := o.take(true); !c.large || c.tiles != nil || len(c.rects) != 8 {
+		t.Errorf("a large change in pieces: large %v, %d tiles, %d rectangles", c.large, len(c.tiles), len(c.rects))
+	}
+	// A tile cut from an image that is older than a patch shows the patch.
+	late := newCanvas(w, h, 40)
+	late.fill(char, 250)
+	o.add(patch{bgra: cut(late.pix, w*4, image.Point{}, char), seen: 100})
+	o.take(true)
+	b.fill(image.Rect(90, 50, 100, 62), 10)
+	o.composed(b.pix, w*4, []image.Rectangle{image.Rect(90, 48, 120, 66)})
+	for _, x := range o.take(true).tiles {
+		if in := char.Intersect(x.at); !in.Empty() {
+			if got := x.rgba().RGBAAt(in.Min.X-x.at.Min.X, in.Min.Y-x.at.Min.Y); got.R != 250 {
+				t.Errorf("a tile undoes the patch: %v", got)
+			}
+		}
+	}
+}
+
 func TestPatchAtOddPosition(t *testing.T) {
 	const w, h = 40, 40
 	c := newCanvas(w, h, 0)
@@ -159,5 +218,51 @@ func TestMergeRects(t *testing.T) {
 		[]image.Rectangle{image.Rect(5, 5, 55, 55), image.Rect(80, 0, 90, 10)})
 	if len(got) != 2 || got[0] != image.Rect(0, 0, 60, 60) || got[1] != image.Rect(80, 0, 90, 10) {
 		t.Errorf("merged = %v", got)
+	}
+}
+
+func TestLookingAtParts(t *testing.T) {
+	const w, h = 1000, 700
+	whole := image.Rect(0, 0, w, h)
+	all := []image.Rectangle{whole}
+	a, b := newCanvas(w, h, 10), newCanvas(w, h, 10)
+	char, digit := image.Rect(500, 300, 508, 316), image.Rect(800, 680, 808, 690)
+	// A character and its column in the status bar, a key earlier.
+	parts := around([]image.Rectangle{char.Add(image.Pt(-8, 0)), digit}, whole)
+	area := 0
+	for _, p := range parts {
+		area += p.Dx() * p.Dy()
+	}
+	if len(parts) != 2 || !char.In(parts[0]) || !digit.In(parts[1]) || area > w*h/10 {
+		t.Fatalf("looking at %v for %v and %v", parts, char, digit)
+	}
+	b.fill(char, 99)
+	b.fill(digit, 99)
+	b.fill(image.Rect(0, 100, 50, 108), 99) // elsewhere: for the whole window
+	r := changedWithin(a.pix, b.pix, w*4, parts)
+	if len(r) != 2 || !char.In(r[0]) || !digit.In(r[1]) || cutOff(r, parts, whole) {
+		t.Fatalf("changes %v", r)
+	}
+	for _, x := range r {
+		copyPart(a.pix, b.pix, w*4, x)
+	}
+	if len(changedWithin(a.pix, b.pix, w*4, parts)) != 0 || len(changedWithin(a.pix, b.pix, w*4, all)) != 1 {
+		t.Error("copying the changes does not settle just them")
+	}
+	// A scrolled page reaches beyond the parts, a line at the window's own
+	// edge does not.
+	b.fill(image.Rect(100, 0, 900, h), 50)
+	if !cutOff(changedWithin(a.pix, b.pix, w*4, parts), parts, whole) {
+		t.Error("a change that goes on is taken for complete")
+	}
+	corner := around([]image.Rectangle{image.Rect(2, 2, 10, 18)}, whole)
+	if corner[0].Min != (image.Point{}) || cutOff([]image.Rectangle{image.Rect(0, 0, 10, 18)}, corner, whole) {
+		t.Error("the window's edge counts as a cut")
+	}
+	if cutOff(changedWithin(a.pix, b.pix, w*4, all), all, whole) {
+		t.Error("the whole window cuts something off")
+	}
+	if r := around([]image.Rectangle{image.Rect(0, 0, 900, 600)}, whole); r != nil {
+		t.Errorf("after a large change %v is looked at", r)
 	}
 }

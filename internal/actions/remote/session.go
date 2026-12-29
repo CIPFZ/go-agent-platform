@@ -108,6 +108,7 @@ func newSession(m *Manager, r OpenRequest, p Params) *session {
 	s.params.Keyframe = s.keyframe
 	s.params.Interactive = s.interactive
 	s.params.BeforeInput = &InputHook{}
+	s.params.tiles = &tileSender{}
 	go s.inputWorker()
 	return s
 }
@@ -235,6 +236,9 @@ func (s *session) setStatus(st Status) {
 	s.mu.Lock()
 	s.status = st
 	s.mu.Unlock()
+	if st.Capture != "native" {
+		s.params.tiles.reset() // nothing else clears them
+	}
 	s.send(map[string]any{"t": "status", "capture": st.Capture, "encoder": st.Encoder})
 }
 
@@ -370,6 +374,13 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 	switch dc.Label() {
 	case "input", "pointer":
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) { s.enqueue(msg.Data) })
+	case "tiles":
+		// The page says when it can show tiles in step with the video.
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+			if string(msg.Data) == "on" {
+				s.params.tiles.attach(dc)
+			}
+		})
 	case "control":
 		dc.OnOpen(func() {
 			s.mu.Lock()

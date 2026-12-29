@@ -35,6 +35,8 @@ type Params struct {
 	// BeforeInput is run right before every input that may change what the
 	// desktop shows; a source can hook into it. It may be nil.
 	BeforeInput *InputHook
+	// tiles shows small changes over the video; nil if the viewer cannot.
+	tiles *tileSender
 }
 
 // InputHook calls a function that can be set and removed at any time.
@@ -367,6 +369,7 @@ func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit 
 	started := time.Now()
 	var first, last time.Time
 	buf := make([]byte, 2048)
+	size := 0 // of the current frame
 	for {
 		select {
 		case <-ctx.Done():
@@ -412,8 +415,10 @@ func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit 
 					feed.pump.sending.Store(true)
 					emit(pkt)
 					feed.pump.sending.Store(false)
+					size += len(pkt.Payload)
 					if pkt.Marker {
-						feed.pump.ack()
+						feed.pump.ack(pkt.Timestamp, size) // as emit renumbered it
+						size = 0
 					}
 				}
 			}

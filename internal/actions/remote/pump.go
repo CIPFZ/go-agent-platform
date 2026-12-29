@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -14,6 +15,9 @@ type grabber interface {
 	Next(timeout time.Duration) (changed bool, err error)
 	// Size of the picture; it never changes.
 	Size() (w, h int)
+	// Take returns what changed since it was called last, and says whether
+	// the next changes are wanted as tiles at all.
+	Take(tiles bool) change
 	// WriteTo writes the picture (NV12).
 	WriteTo(w io.Writer) (int64, error)
 	Close()
@@ -55,10 +59,22 @@ const (
 	grabWait = 50 * time.Millisecond
 )
 
-// settle is when the last picture is sent again after the desktop stopped
-// changing. The encoder spends the repeats on quality, and a viewer that
-// lost the last packets notices the gap; the final interval repeats for ever.
-var settle = []time.Duration{100 * time.Millisecond, 400 * time.Millisecond, 1500 * time.Millisecond, 5 * time.Second}
+// After a change the encoder has only had one frame's share of bits for it.
+// The picture is sent again until the encoder has nothing left to improve,
+// which shows in frames that carry next to nothing. Some do so earlier, while
+// the bits of a large frame are being paid back, hence the least time.
+const (
+	refineEvery = 40 * time.Millisecond
+	refineLeast = 600 * time.Millisecond
+	refineMost  = 3 * time.Second
+	refineQuiet = 5   // frames in a row
+	quietFrame  = 600 // bytes
+	// repeatEvery is how often a finished picture is sent. It costs some 60
+	// bytes. A viewer that lost the last packets notices the gap, and Chrome
+	// does not take the silence for a failure: after three seconds without a
+	// frame it asks for a keyframe, which starts the picture's quality over.
+	repeatEvery = 2 * time.Second
+)
 
 // pump feeds an encoder with the desktop: a frame when something changed, at
 // most fps a second, always the newest content.
@@ -70,8 +86,17 @@ type pump struct {
 	interactive func() bool
 	// keyframe is signalled when the viewer needs one.
 	keyframe <-chan struct{}
+	// tiles shows small changes without the encoder; nil if the viewer
+	// cannot.
+	tiles *tileSender
+	// clears holds, for each frame inside the encoder, what tiles it makes
+	// obsolete.
+	mu     sync.Mutex
+	clears []tileClear
 	// acks is signalled for every frame that left the encoder.
 	acks chan struct{}
+	// quiet counts the frames in a row that carried next to nothing.
+	quiet atomic.Int32
 	// oldest is when the oldest frame inside the encoder was written, in
 	// Unix nanoseconds, or 0: what tells a stalled encoder from a still
 	// desktop.
@@ -81,8 +106,8 @@ type pump struct {
 	sending atomic.Bool
 }
 
-func newPump(fps int, keyframe <-chan struct{}, interactive func() bool) *pump {
-	return &pump{fps: fps, keyframe: keyframe, interactive: interactive, acks: make(chan struct{}, 64)}
+func newPump(p Params) *pump {
+	return &pump{fps: p.FPS, keyframe: p.Keyframe, interactive: p.Interactive, tiles: p.tiles, acks: make(chan struct{}, 64)}
 }
 
 // interval is the shortest time between two frames at the moment.
@@ -94,8 +119,21 @@ func (p *pump) interval() time.Duration {
 	return time.Second / time.Duration(fps)
 }
 
-// ack reports that a frame left the encoder.
-func (p *pump) ack() {
+// ack reports that a frame left the encoder, with the timestamp it carries
+// to the viewer and its size.
+func (p *pump) ack(timestamp uint32, size int) {
+	if size <= quietFrame {
+		p.quiet.Add(1)
+	} else {
+		p.quiet.Store(0)
+	}
+	p.mu.Lock()
+	var c tileClear
+	if len(p.clears) > 0 {
+		c, p.clears = p.clears[0], p.clears[1:]
+	}
+	p.mu.Unlock()
+	p.tiles.clear(c, timestamp)
 	select {
 	case p.acks <- struct{}{}:
 	default:
@@ -122,9 +160,11 @@ func (p *pump) run(ctx context.Context, g grabber, w io.Writer) error {
 		inside  []time.Time // when each frame inside the encoder was written
 		have    bool        // the picture holds the desktop
 		wantKey bool        // the viewer asked for a keyframe
-		repeats int         // of the last picture so far
+		since   time.Time   // when the picture last changed
 		tick    int64
 		head    [ivfFrameHeader]byte
+		lost    tileClear // of frames whose end was never seen
+		budget  tileBudget
 	)
 	acked := func() {
 		if len(inside) > 0 {
@@ -146,6 +186,12 @@ func (p *pump) run(ctx context.Context, g grabber, w io.Writer) error {
 		now := time.Now()
 		if len(inside) >= maxInFlight && now.Sub(wrote) > ackLost && !p.sending.Load() {
 			inside = inside[:0]
+			p.mu.Lock()
+			for _, c := range p.clears {
+				lost.add(c)
+			}
+			p.clears = nil
+			p.mu.Unlock()
 		}
 		// While a frame could not be written anyway, let changes gather: the
 		// desktop is then read once per frame sent, not once per refresh.
@@ -166,7 +212,10 @@ func (p *pump) run(ctx context.Context, g grabber, w io.Writer) error {
 			continue
 		}
 
-		repeatAt := wrote.Add(settle[repeats])
+		repeatAt := wrote.Add(repeatEvery)
+		if age := now.Sub(since); age < refineLeast || age < refineMost && p.quiet.Load() < refineQuiet {
+			repeatAt = wrote.Add(refineEvery)
+		}
 		key := wantKey && now.Sub(keyed) >= keyframeGap
 		pending := have && (key || !now.Before(repeatAt))
 		var wait time.Duration
@@ -180,16 +229,30 @@ func (p *pump) run(ctx context.Context, g grabber, w io.Writer) error {
 		if err != nil {
 			return err
 		}
-		have = have || changed
+		obsolete := lost
+		if changed {
+			c := g.Take(!budget.moving(now))
+			if !have && !c.large {
+				continue // a patch, before there is a desktop to put it on
+			}
+			if have && budget.allow(c, now) && p.tiles.send(c.tiles) {
+				// The viewer has it; the video gets it with its next frame.
+				changed = false
+				due = time.Now().Add(p.interval())
+			} else {
+				obsolete.add(tileClear{before: p.tiles.next(), rects: c.rects})
+			}
+			have = true
+		}
 		if !changed && !pending {
 			continue
 		}
+		lost = tileClear{}
 		now = time.Now()
 
-		if changed {
-			repeats = 0
-		} else if !key {
-			repeats = min(repeats+1, len(settle)-1)
+		if changed || key {
+			since = now
+			p.quiet.Store(0)
 		}
 		if start.IsZero() {
 			// The first frame is a keyframe by itself. Its tick has to be 0:
@@ -206,6 +269,9 @@ func (p *pump) run(ctx context.Context, g grabber, w io.Writer) error {
 		binary.LittleEndian.PutUint64(head[4:], uint64(tick))
 		inside = append(inside, now)
 		p.setOldest(inside)
+		p.mu.Lock()
+		p.clears = append(p.clears, obsolete)
+		p.mu.Unlock()
 		wrote = now
 		// Keep the average rate exact. A late frame, or the first after a
 		// pause, may be followed by one other at once, but no more: reading

@@ -53,10 +53,16 @@ type WindowImage struct {
 	w, h       int
 }
 
-// Read copies the foreground window's client area. An application that
-// presents through the GPU leaves nothing to be read here: its image then
-// never changes. Reading needs no cooperation of the application.
-func (m *WindowImage) Read() error {
+// ErrOtherWindow means that a part was asked for of a window that is not in
+// the foreground any more, or has moved.
+var ErrOtherWindow = errors.New("the foreground window is another one or has moved")
+
+// Read copies the foreground window's client area, or only part of it (in
+// client coordinates) if part is not empty; the rest of the image then stays
+// as it was. An application that presents through the GPU leaves nothing to
+// be read here: its image then never changes. Reading needs no cooperation of
+// the application.
+func (m *WindowImage) Read(part RECT) error {
 	if err := Find(procGetForegroundWindow, procGetClientRect, procClientToScreen, procGetWindowRect, procGetDCEx, procBitBlt, procGdiFlush); err != nil {
 		return err
 	}
@@ -79,8 +85,14 @@ func (m *WindowImage) Read() error {
 	if w < 16 || h < 16 || w > 8192 || h > 8192 {
 		return ErrNoWindow
 	}
-	if err := m.resize(w, h); err != nil {
-		return err
+	bounds := RECT{origin.X, origin.Y, origin.X + int32(w), origin.Y + int32(h)}
+	if part == (RECT{}) {
+		part = RECT{Right: int32(w), Bottom: int32(h)}
+		if err := m.resize(w, h); err != nil {
+			return err
+		}
+	} else if m.Window != hwnd || m.Bounds != bounds {
+		return ErrOtherWindow
 	}
 	// A device context belongs to the thread that got it.
 	runtime.LockOSThread()
@@ -91,14 +103,15 @@ func (m *WindowImage) Read() error {
 		return ErrNoWindow
 	}
 	const srcCopy = 0xcc0020
-	ok, _ := Call(procBitBlt, m.dc, 0, 0, uintptr(w), uintptr(h), src, uintptr(origin.X-frame.Left), uintptr(origin.Y-frame.Top), srcCopy)
+	ok, _ := Call(procBitBlt, m.dc, uintptr(part.Left), uintptr(part.Top), uintptr(part.Right-part.Left), uintptr(part.Bottom-part.Top),
+		src, uintptr(origin.X-frame.Left+part.Left), uintptr(origin.Y-frame.Top+part.Top), srcCopy)
 	_, _ = Call(procGdiFlush)
 	_, _ = Call(procReleaseDC, hwnd, src)
 	if ok == 0 {
 		return ErrNoWindow
 	}
 	m.Window = hwnd
-	m.Bounds = RECT{origin.X, origin.Y, origin.X + int32(w), origin.Y + int32(h)}
+	m.Bounds = bounds
 	return nil
 }
 

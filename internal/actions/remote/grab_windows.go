@@ -87,6 +87,12 @@ func newDuplicationGrabber(p Params) (grabber, error) {
 
 func (g *duplicationGrabber) Size() (w, h int) { return g.overlay.pic.w, g.overlay.pic.h }
 
+func (g *duplicationGrabber) Take(tiles bool) change {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.overlay.take(tiles)
+}
+
 func (g *duplicationGrabber) WriteTo(w io.Writer) (int64, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -165,7 +171,7 @@ func (g *duplicationGrabber) next(timeout time.Duration) (bool, error) {
 		defer g.mu.Unlock()
 		var out []win.RECT
 		for _, r := range g.overlay.settle(composed) {
-			out = append(out, win.RECT{Left: int32(r.Min.X), Top: int32(r.Min.Y), Right: int32(r.Max.X), Bottom: int32(r.Max.Y)})
+			out = append(out, rect(r))
 		}
 		return out
 	}, func(pix []byte, stride int, dirty []win.RECT) {
@@ -180,11 +186,10 @@ func (g *duplicationGrabber) next(timeout time.Duration) (bool, error) {
 	if errors.Is(err, win.ErrDuplicationLost) {
 		return false, g.reopen()
 	}
-	first := g.changed.IsZero()
 	if arrived {
 		g.changed = time.Now()
 	}
-	return arrived && (different || first), err
+	return arrived && different, err
 }
 
 // patch shows ps at once.

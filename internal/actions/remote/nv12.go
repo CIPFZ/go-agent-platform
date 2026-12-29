@@ -88,33 +88,48 @@ func (p *nv12) rows(src bgra, r image.Rectangle) {
 	}
 }
 
-// spans calls f with the parts of pix that hold r, rounded outwards.
-func (p *nv12) spans(r image.Rectangle, f func(part []byte) bool) bool {
-	r = image.Rect(r.Min.X&^1, r.Min.Y&^1, (r.Max.X+1)&^1, (r.Max.Y+1)&^1).Intersect(image.Rect(0, 0, p.w, p.h))
-	for y := r.Min.Y; y < r.Max.Y; y++ {
-		if !f(p.pix[y*p.w+r.Min.X:][:r.Dx()]) {
-			return false
-		}
-	}
-	for y := r.Min.Y / 2; y < r.Max.Y/2; y++ {
-		if !f(p.pix[(p.h+y)*p.w+r.Min.X:][:r.Dx()]) {
-			return false
-		}
-	}
-	return true
+// even rounds r outwards to whole chroma samples of the picture.
+func (p *nv12) even(r image.Rectangle) image.Rectangle {
+	return image.Rect(r.Min.X&^1, r.Min.Y&^1, (r.Max.X+1)&^1, (r.Max.Y+1)&^1).Intersect(image.Rect(0, 0, p.w, p.h))
 }
 
 // copyOf appends the part of the picture under r to b.
 func (p *nv12) copyOf(b []byte, r image.Rectangle) []byte {
-	p.spans(r, func(part []byte) bool { b = append(b, part...); return true })
+	r = p.even(r)
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		b = append(b, p.pix[y*p.w+r.Min.X:][:r.Dx()]...)
+	}
+	for y := r.Min.Y / 2; y < r.Max.Y/2; y++ {
+		b = append(b, p.pix[(p.h+y)*p.w+r.Min.X:][:r.Dx()]...)
+	}
 	return b
 }
 
-// equals reports whether the part under r is still what copyOf returned.
-func (p *nv12) equals(b []byte, r image.Rectangle) bool {
-	return p.spans(r, func(part []byte) bool {
-		same := len(b) >= len(part) && bytes.Equal(b[:len(part)], part)
-		b = b[min(len(part), len(b)):]
-		return same
-	})
+// changed returns the smallest rectangle within r outside of which the
+// picture is still what copyOf returned, and what follows that in b.
+func (p *nv12) changed(b []byte, r image.Rectangle) (image.Rectangle, []byte) {
+	r = p.even(r)
+	var box image.Rectangle
+	row := func(now []byte, y, height int) {
+		was := b[:len(now)]
+		b = b[len(now):]
+		if bytes.Equal(was, now) {
+			return
+		}
+		lo, hi := 0, len(now)
+		for was[lo] == now[lo] {
+			lo++
+		}
+		for was[hi-1] == now[hi-1] {
+			hi--
+		}
+		box = box.Union(image.Rect(r.Min.X+lo&^1, y, r.Min.X+(hi+1)&^1, y+height))
+	}
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		row(p.pix[y*p.w+r.Min.X:][:r.Dx()], y, 1)
+	}
+	for y := r.Min.Y / 2; y < r.Max.Y/2; y++ {
+		row(p.pix[(p.h+y)*p.w+r.Min.X:][:r.Dx()], y*2, 2)
+	}
+	return box, b
 }

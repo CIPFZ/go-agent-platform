@@ -15,6 +15,7 @@ import (
 // stillPicture is the part of a grabber that holds the picture.
 type stillPicture struct{ pic *nv12 }
 
+func (s stillPicture) Take(bool) change { return change{large: true} }
 func (s stillPicture) Size() (int, int) { return s.pic.w, s.pic.h }
 func (s stillPicture) WriteTo(w io.Writer) (int64, error) {
 	n, err := w.Write(s.pic.pix)
@@ -54,11 +55,20 @@ type sentFrame struct {
 // encoderPipe records the frames a pump writes and acknowledges each after
 // delay; a negative delay never does.
 type encoderPipe struct {
-	p      *pump
-	start  time.Time
-	delay  time.Duration
-	header []byte
-	frames []sentFrame
+	// refines is how many frames after a change still carry something.
+	refines int
+	p       *pump
+	start   time.Time
+	delay   time.Duration
+	header  []byte
+	frames  []sentFrame
+}
+
+func (e *encoderPipe) size(frame uint32) int {
+	if int(frame) <= e.refines {
+		return 5000
+	}
+	return 80
 }
 
 func (e *encoderPipe) Write(b []byte) (int, error) {
@@ -68,7 +78,8 @@ func (e *encoderPipe) Write(b []byte) (int, error) {
 	case ivfFrameHeader:
 		e.frames = append(e.frames, sentFrame{time.Since(e.start), int64(binary.LittleEndian.Uint64(b[4:]))})
 		if e.delay >= 0 {
-			time.AfterFunc(e.delay, e.p.ack)
+			at := uint32(len(e.frames))
+			time.AfterFunc(e.delay, func() { e.p.ack(at, e.size(at)) })
 		}
 	}
 	return len(b), nil
@@ -76,7 +87,7 @@ func (e *encoderPipe) Write(b []byte) (int, error) {
 
 func runPump(t *testing.T, period, active, total, delay time.Duration, keyframe chan struct{}, during func()) (*encoderPipe, *scriptedGrabber) {
 	t.Helper()
-	p := newPump(30, keyframe, nil)
+	p := newPump(Params{FPS: 30, Keyframe: keyframe})
 	start := time.Now()
 	g := &scriptedGrabber{stillPicture: stillPicture{newNV12(4, 4)}, period: period, next: start, stop: start.Add(active)}
 	e := &encoderPipe{p: p, start: start, delay: delay}
@@ -138,7 +149,7 @@ func TestPumpKeepsUpWithSlowReads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Waiting for a refresh and reading it take up to 36 ms, a little
 		// more than the interval.
-		p := newPump(30, nil, nil)
+		p := newPump(Params{FPS: 30})
 		start := time.Now()
 		g := &slowGrabber{scriptedGrabber{stillPicture: stillPicture{newNV12(4, 4)}, period: time.Second / 64, next: start, stop: start.Add(time.Hour)}, 20 * time.Millisecond}
 		e := &encoderPipe{p: p, start: start, delay: 10 * time.Millisecond}
@@ -156,7 +167,7 @@ func TestPumpKeepsUpWithSlowReads(t *testing.T) {
 func TestPumpSpeedsUpWhileOperated(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		p := newPump(30, nil, func() bool { return time.Since(start) < 5*time.Second })
+		p := newPump(Params{FPS: 30, Interactive: func() bool { return time.Since(start) < 5*time.Second }})
 		g := &scriptedGrabber{stillPicture: stillPicture{newNV12(4, 4)}, period: time.Second / 64, next: start, stop: start.Add(time.Hour)}
 		e := &encoderPipe{p: p, start: start, delay: 5 * time.Millisecond}
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -177,16 +188,28 @@ func TestPumpSpeedsUpWhileOperated(t *testing.T) {
 }
 
 func TestPumpIdlesOnAStillDesktop(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		e, _ := runPump(t, time.Second, 0, 20*time.Second, 10*time.Millisecond, nil, nil)
-		// The first picture, three repeats that settle it, then one every 5 s.
-		if n := len(e.frames); n < 6 || n > 8 {
-			t.Errorf("%d frames in 20 still seconds: %v", n, e.frames)
-		}
-		if keys(e) != 0 {
-			t.Errorf("a still desktop sent %d keyframes nobody asked for", keys(e))
-		}
-	})
+	for _, c := range []struct{ refines, least, most int }{
+		{1, 22, 28},      // simple: 0.6 s of repeats, then one every 2 s
+		{30, 40, 48},     // improved by 30 frames, 5 quiet ones to be sure
+		{1000, 80, 88}} { // never done: 3 s at most
+		synctest.Test(t, func(t *testing.T) {
+			p := newPump(Params{FPS: 30})
+			start := time.Now()
+			g := &scriptedGrabber{stillPicture: stillPicture{newNV12(4, 4)}, period: time.Second, next: start, stop: start}
+			e := &encoderPipe{p: p, start: start, delay: 10 * time.Millisecond, refines: c.refines}
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			if err := p.run(ctx, g, e); err != nil {
+				t.Fatal(err)
+			}
+			if n := len(e.frames); n < c.least || n > c.most {
+				t.Errorf("%d frames in 20 still seconds, want %d to %d", n, c.least, c.most)
+			}
+			if keys(e) != 0 {
+				t.Errorf("a still desktop sent %d keyframes nobody asked for", keys(e))
+			}
+		})
+	}
 }
 
 func TestPumpReactsAtOnceAfterIdling(t *testing.T) {
@@ -228,12 +251,12 @@ func TestPumpWaitsForABlockedNetwork(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// The network takes nothing for three seconds. Frames sent into it
 		// meanwhile would all be shown late.
-		p := newPump(30, nil, nil)
+		p := newPump(Params{FPS: 30})
 		start := time.Now()
 		g := &scriptedGrabber{stillPicture: stillPicture{newNV12(4, 4)}, period: time.Second / 64, next: start, stop: start.Add(time.Hour)}
 		e := &encoderPipe{p: p, start: start, delay: -1}
 		p.sending.Store(true)
-		time.AfterFunc(3*time.Second, func() { p.sending.Store(false); p.ack(); p.ack() })
+		time.AfterFunc(3*time.Second, func() { p.sending.Store(false); p.ack(0, 0); p.ack(0, 0) })
 		ctx, cancel := context.WithTimeout(t.Context(), 3100*time.Millisecond)
 		defer cancel()
 		if err := p.run(ctx, g, e); err != nil {
