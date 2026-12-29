@@ -17,6 +17,7 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 
 	"github.com/CIPFZ/go-agent-platform/internal/actions/clipboard"
@@ -69,6 +70,9 @@ type Options struct {
 	// prompt, which this process can neither capture nor operate; nil means
 	// it never is.
 	Desktop func() Desktop
+	// NativeCapture prefers capturing in this process over letting ffmpeg
+	// capture.
+	NativeCapture bool
 	// Source overrides the ffmpeg pipeline (tests).
 	Source Source
 	// Audio overrides the capture of the desktop's sound (tests).
@@ -122,7 +126,7 @@ func New(o Options) *Manager {
 	}
 	src := o.Source
 	if src == nil {
-		src = newFFmpegSource(o.FFmpeg)
+		src = newFFmpegSource(o.FFmpeg, o.NativeCapture)
 	}
 	aud := o.Audio
 	if aud == nil {
@@ -374,10 +378,16 @@ func (m *Manager) connect(ctx context.Context, s *session, offer string) (string
 	}
 	// Reading RTCP drives the interceptors (retransmissions, reports).
 	go func() {
-		buf := make([]byte, 1500)
 		for {
-			if _, _, err := sender.Read(buf); err != nil {
+			pkts, _, err := sender.ReadRTCP()
+			if err != nil {
 				return
+			}
+			for _, pkt := range pkts {
+				switch pkt.(type) {
+				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+					s.requestKeyframe()
+				}
 			}
 		}
 	}()

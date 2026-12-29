@@ -53,6 +53,7 @@ type session struct {
 	remote   string
 	started  time.Time
 	params   Params
+	keyframe chan struct{}
 	// vsize and scale are what a virtual monitor is given.
 	vsize protocol.Rect
 	scale float64
@@ -96,6 +97,8 @@ func newSession(m *Manager, r OpenRequest, p Params) *session {
 		params: p, ctx: ctx, cancel: cancel, events: make(chan message, eventBacklog), done: make(chan struct{}),
 		state: "connecting", keys: map[string]input.Key{}, buttons: map[input.Button]bool{}}
 	s.lastInput = s.started
+	s.keyframe = make(chan struct{}, 1)
+	s.params.Keyframe = s.keyframe
 	go s.inputWorker()
 	return s
 }
@@ -224,6 +227,14 @@ func (s *session) setStatus(st Status) {
 	s.status = st
 	s.mu.Unlock()
 	s.send(map[string]any{"t": "status", "capture": st.Capture, "encoder": st.Encoder})
+}
+
+// requestKeyframe passes on that the viewer lost the picture.
+func (s *session) requestKeyframe() {
+	select {
+	case s.keyframe <- struct{}{}:
+	default:
+	}
 }
 
 // secureVideo has the helper capture the lock screen and forwards the RTP

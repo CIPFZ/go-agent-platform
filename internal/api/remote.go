@@ -41,6 +41,7 @@ func (a *API) newRemote(d Deps) *remote.Manager {
 		Secure:         d.RemoteSecure,
 		StateDir:       filepath.Dir(d.Config.JobDir),
 		Desktop:        func() remote.Desktop { return remote.Desktop{Locked: a.session().Locked} },
+		NativeCapture:  d.Config.RemoteNativeCapture,
 		Source:         d.RemoteSource,
 		Loopback:       d.RemoteLoopback,
 		Now:            d.Now,

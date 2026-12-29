@@ -153,6 +153,7 @@ Windows 进程启动后首先调用 `SetProcessDpiAwarenessContext(DPI_AWARENESS
 -remote              启用网页远程桌面（/remote/），仅 Windows，见 remote-desktop-design.md
 -remote-udp-port     网页远程桌面的视频、声音与输入所用的 UDP 端口，默认 7071
 -remote-idle-release 网页远程桌面无输入多久后自动释放使用权，默认 10m，0 表示不自动释放
+-remote-native-capture  实验性：由本进程采集远程桌面画面，ffmpeg 只负责编码，默认关闭，见 remote-desktop-design.md 第 10 节
 -desktop-service     作为锁屏支持服务运行（由服务管理器启动，见 remote-desktop-design.md 5.14）
 -desktop-helper      作为锁屏助手运行（由 -desktop-service 启动）
 ```
