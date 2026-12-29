@@ -17,15 +17,14 @@ import (
 
 // blinkGrabber changes a square of its picture every period while active.
 type blinkGrabber struct {
-	pic    *nv12
+	stillPicture
 	period time.Duration
 	active time.Duration
 	start  time.Time
 	n      int
 }
 
-func (g *blinkGrabber) Picture() *nv12 { return g.pic }
-func (g *blinkGrabber) Close()         {}
+func (g *blinkGrabber) Close() {}
 func (g *blinkGrabber) Next(timeout time.Duration) (bool, error) {
 	if g.start.IsZero() {
 		g.start = time.Now()
@@ -80,12 +79,11 @@ func withX264(t *testing.T, g grabber) (string, candidate) {
 
 // noiseGrabber changes its whole picture for every frame.
 type noiseGrabber struct {
-	pic *nv12
+	stillPicture
 	rnd *rand.Rand
 }
 
-func (g *noiseGrabber) Picture() *nv12 { return g.pic }
-func (g *noiseGrabber) Close()         {}
+func (g *noiseGrabber) Close() {}
 func (g *noiseGrabber) Next(time.Duration) (bool, error) {
 	g.rnd.Read(g.pic.pix)
 	return true, nil
@@ -95,7 +93,7 @@ func (g *noiseGrabber) Next(time.Duration) (bool, error) {
 // that takes the timestamp resolution for the frame rate gives each frame a
 // sixtieth of its share.
 func TestNativePipelineUsesItsBitrate(t *testing.T) {
-	ffmpeg, c := withX264(t, &noiseGrabber{pic: newNV12(1280, 720), rnd: rand.New(rand.NewSource(1))})
+	ffmpeg, c := withX264(t, &noiseGrabber{stillPicture: stillPicture{newNV12(1280, 720)}, rnd: rand.New(rand.NewSource(1))})
 	s := &ffmpegSource{ffmpeg: ffmpeg, displayActive: func() bool { return true }, bad: map[string]time.Time{}}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
@@ -119,7 +117,7 @@ func TestNativePipelineUsesItsBitrate(t *testing.T) {
 // follows, and a keyframe has to come when it is asked for.
 func TestNativePipeline(t *testing.T) {
 	const period = 250 * time.Millisecond // slower than the frame rate: each change is a lone frame
-	g := &blinkGrabber{pic: newNV12(1280, 720), period: period, active: 2 * time.Second}
+	g := &blinkGrabber{stillPicture: stillPicture{newNV12(1280, 720)}, period: period, active: 2 * time.Second}
 	ffmpeg, c := withX264(t, g)
 	want := make(chan struct{}, 1)
 	s := &ffmpegSource{ffmpeg: ffmpeg, displayActive: func() bool { return true }, bad: map[string]time.Time{}}

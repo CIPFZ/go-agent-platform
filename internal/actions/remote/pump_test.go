@@ -5,24 +5,33 @@ import (
 	"context"
 	"encoding/binary"
 	"image"
+	"io"
 	"math/rand"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
+// stillPicture is the part of a grabber that holds the picture.
+type stillPicture struct{ pic *nv12 }
+
+func (s stillPicture) Size() (int, int) { return s.pic.w, s.pic.h }
+func (s stillPicture) WriteTo(w io.Writer) (int64, error) {
+	n, err := w.Write(s.pic.pix)
+	return int64(n), err
+}
+
 // scriptedGrabber changes the desktop every period until stop; reads counts
 // how often a change was picked up.
 type scriptedGrabber struct {
-	pic    *nv12
+	stillPicture
 	period time.Duration
 	stop   time.Time
 	next   time.Time
 	reads  int
 }
 
-func (g *scriptedGrabber) Picture() *nv12 { return g.pic }
-func (g *scriptedGrabber) Close()         {}
+func (g *scriptedGrabber) Close() {}
 func (g *scriptedGrabber) Next(timeout time.Duration) (bool, error) {
 	now := time.Now()
 	if g.next.After(g.stop) || g.next.After(now.Add(timeout)) {
@@ -67,9 +76,9 @@ func (e *encoderPipe) Write(b []byte) (int, error) {
 
 func runPump(t *testing.T, period, active, total, delay time.Duration, keyframe chan struct{}, during func()) (*encoderPipe, *scriptedGrabber) {
 	t.Helper()
-	p := newPump(30, keyframe)
+	p := newPump(30, keyframe, nil)
 	start := time.Now()
-	g := &scriptedGrabber{pic: newNV12(4, 4), period: period, next: start, stop: start.Add(active)}
+	g := &scriptedGrabber{stillPicture: stillPicture{newNV12(4, 4)}, period: period, next: start, stop: start.Add(active)}
 	e := &encoderPipe{p: p, start: start, delay: delay}
 	ctx, cancel := context.WithTimeout(context.Background(), total)
 	defer cancel()
@@ -129,9 +138,9 @@ func TestPumpKeepsUpWithSlowReads(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Waiting for a refresh and reading it take up to 36 ms, a little
 		// more than the interval.
-		p := newPump(30, nil)
+		p := newPump(30, nil, nil)
 		start := time.Now()
-		g := &slowGrabber{scriptedGrabber{pic: newNV12(4, 4), period: time.Second / 64, next: start, stop: start.Add(time.Hour)}, 20 * time.Millisecond}
+		g := &slowGrabber{scriptedGrabber{stillPicture: stillPicture{newNV12(4, 4)}, period: time.Second / 64, next: start, stop: start.Add(time.Hour)}, 20 * time.Millisecond}
 		e := &encoderPipe{p: p, start: start, delay: 10 * time.Millisecond}
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -140,6 +149,29 @@ func TestPumpKeepsUpWithSlowReads(t *testing.T) {
 		}
 		if n := len(e.frames); n < 270 || n > 302 {
 			t.Errorf("%d frames in 10 s, want nearly 300", n)
+		}
+	})
+}
+
+func TestPumpSpeedsUpWhileOperated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		p := newPump(30, nil, func() bool { return time.Since(start) < 5*time.Second })
+		g := &scriptedGrabber{stillPicture: stillPicture{newNV12(4, 4)}, period: time.Second / 64, next: start, stop: start.Add(time.Hour)}
+		e := &encoderPipe{p: p, start: start, delay: 5 * time.Millisecond}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		if err := p.run(ctx, g, e); err != nil {
+			t.Fatal(err)
+		}
+		var fast int
+		for _, f := range e.frames {
+			if f.at < 5*time.Second {
+				fast++
+			}
+		}
+		if slow := len(e.frames) - fast; fast < 280 || fast > 302 || slow < 140 || slow > 153 {
+			t.Errorf("%d frames in 5 s of operating and %d in 5 s of watching, want 300 and 150", fast, slow)
 		}
 	})
 }
@@ -196,9 +228,9 @@ func TestPumpWaitsForABlockedNetwork(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// The network takes nothing for three seconds. Frames sent into it
 		// meanwhile would all be shown late.
-		p := newPump(30, nil)
+		p := newPump(30, nil, nil)
 		start := time.Now()
-		g := &scriptedGrabber{pic: newNV12(4, 4), period: time.Second / 64, next: start, stop: start.Add(time.Hour)}
+		g := &scriptedGrabber{stillPicture: stillPicture{newNV12(4, 4)}, period: time.Second / 64, next: start, stop: start.Add(time.Hour)}
 		e := &encoderPipe{p: p, start: start, delay: -1}
 		p.sending.Store(true)
 		time.AfterFunc(3*time.Second, func() { p.sending.Store(false); p.ack(); p.ack() })
@@ -298,7 +330,7 @@ func TestNV12InParallel(t *testing.T) {
 	rand.New(rand.NewSource(1)).Read(src)
 	a, b := newNV12(w, h), newNV12(w, h)
 	a.convert(src, w*4, image.Rect(0, 0, w, h))
-	b.rows(src, w*4, image.Rect(0, 0, w, h))
+	b.rows(bgra{src, w * 4, image.Rect(0, 0, w, h)}, image.Rect(0, 0, w, h))
 	if !bytes.Equal(a.pix, b.pix) {
 		t.Error("converting in bands differs")
 	}
@@ -315,7 +347,7 @@ func BenchmarkNV12(b *testing.B) {
 	})
 	b.Run("one core", func(b *testing.B) {
 		for b.Loop() {
-			p.rows(src, w*4, image.Rect(0, 0, w, h))
+			p.rows(bgra{src, w * 4, image.Rect(0, 0, w, h)}, image.Rect(0, 0, w, h))
 		}
 	})
 }

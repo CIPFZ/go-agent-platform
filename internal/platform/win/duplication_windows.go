@@ -232,8 +232,10 @@ func duplicate(adapter, output unsafe.Pointer) (*Duplication, error) {
 // Next waits up to timeout for the desktop to change. When it did, read is
 // called with the image (BGRA, stride bytes per row) and the rectangles that
 // changed since the previous call; pix is valid only during the call. A
-// moving pointer alone is not a change.
-func (d *Duplication) Next(timeout time.Duration, read func(pix []byte, stride int, dirty []RECT)) (bool, error) {
+// moving pointer alone is not a change. also, which may be nil, names
+// rectangles wanted besides the changed ones, given when the image was
+// composed (Ticks).
+func (d *Duplication) Next(timeout time.Duration, also func(composed int64) []RECT, read func(pix []byte, stride int, dirty []RECT)) (bool, error) {
 	var info dxgiFrameInfo
 	var resource unsafe.Pointer
 	hr := comCall(d.dup, slotDupAcquire, uintptr(max(timeout.Milliseconds(), 0)), uintptr(unsafe.Pointer(&info)), uintptr(unsafe.Pointer(&resource)))
@@ -246,7 +248,7 @@ func (d *Duplication) Next(timeout time.Duration, read func(pix []byte, stride i
 	default:
 		return false, hresultError("AcquireNextFrame", hr)
 	}
-	changed, err := d.readFrame(resource, &info, read)
+	changed, err := d.readFrame(resource, &info, also, read)
 	release(resource)
 	// Not held until the next call, as the documentation advises: changes
 	// made meanwhile would then only show with the composition after it.
@@ -261,11 +263,14 @@ func (d *Duplication) Next(timeout time.Duration, read func(pix []byte, stride i
 	return changed, hresultError("ReleaseFrame", hr)
 }
 
-func (d *Duplication) readFrame(resource unsafe.Pointer, info *dxgiFrameInfo, read func([]byte, int, []RECT)) (bool, error) {
+func (d *Duplication) readFrame(resource unsafe.Pointer, info *dxgiFrameInfo, also func(int64) []RECT, read func([]byte, int, []RECT)) (bool, error) {
 	if info.LastPresentTime == 0 {
 		return false, nil // only the pointer moved
 	}
 	dirty, err := d.changes(info)
+	if err == nil && also != nil {
+		dirty = append(dirty, also(info.LastPresentTime)...)
+	}
 	if err != nil || len(dirty) == 0 {
 		return false, err
 	}

@@ -51,6 +51,12 @@ const (
 	releaseKeysWithin = 2 * time.Second
 )
 
+// playoutDelayURI is the header extension that bounds how long a browser may
+// hold a frame back. With 0 to 0 Chrome shows frames as soon as they are
+// decoded instead of pacing them for smoothness; the page's own hints only
+// set the lower bound.
+const playoutDelayURI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
+
 // Options configures a Manager.
 type Options struct {
 	// FFmpeg is the resolved ffmpeg executable; empty disables the service.
@@ -192,6 +198,10 @@ func (m *Manager) init() error {
 				SDPFmtpLine: "minptime=10;useinbandfec=1"},
 			PayloadType: 111,
 		}, webrtc.RTPCodecTypeAudio); err != nil {
+			m.initErr = err
+			return
+		}
+		if err := media.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: playoutDelayURI}, webrtc.RTPCodecTypeVideo); err != nil {
 			m.initErr = err
 			return
 		}
@@ -438,6 +448,11 @@ func (m *Manager) connect(ctx context.Context, s *session, offer string) (string
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
 		return "", protocol.Errorf(protocol.CodeInvalidRequest, "sdp cannot be answered (it must offer H.264 video): %v", err)
+	}
+	for _, e := range sender.GetParameters().HeaderExtensions {
+		if e.URI == playoutDelayURI {
+			s.playoutDelayID = uint8(e.ID)
+		}
 	}
 	gathered := webrtc.GatheringCompletePromise(pc)
 	if err := pc.SetLocalDescription(answer); err != nil {

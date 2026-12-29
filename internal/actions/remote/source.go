@@ -29,6 +29,35 @@ type Params struct {
 	// Keyframe is signalled when the viewer cannot continue without a
 	// keyframe. A source that only sends them periodically ignores it.
 	Keyframe <-chan struct{}
+	// Interactive reports whether the viewer is operating the desktop at the
+	// moment, when a source may raise the frame rate; nil means never.
+	Interactive func() bool
+	// BeforeInput is run right before every input that may change what the
+	// desktop shows; a source can hook into it. It may be nil.
+	BeforeInput *InputHook
+}
+
+// InputHook calls a function that can be set and removed at any time.
+type InputHook struct{ f atomic.Pointer[func()] }
+
+func (h *InputHook) set(f func()) {
+	if h != nil {
+		h.f.Store(&f)
+	}
+}
+
+func (h *InputHook) clear() {
+	if h != nil {
+		h.f.Store(nil)
+	}
+}
+
+func (h *InputHook) run() {
+	if h != nil {
+		if f := h.f.Load(); f != nil {
+			(*f)()
+		}
+	}
 }
 
 // Status is what the source is currently doing.

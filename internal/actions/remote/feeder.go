@@ -30,13 +30,14 @@ func newFeeder(c *candidate, p Params, cmd *exec.Cmd) (*feeder, error) {
 	}
 	// The pipe holds one frame, so writing one does not wait for ffmpeg to
 	// read it piece by piece.
-	r, w, err := framePipe(len(g.Picture().pix) + 64<<10)
+	width, height := g.Size()
+	r, w, err := framePipe(width*height*3/2 + 64<<10)
 	if err != nil {
 		g.Close()
 		return nil, err
 	}
 	cmd.Stdin = r
-	f := &feeder{pump: newPump(p.FPS, p.Keyframe), grab: g, r: r, w: w}
+	f := &feeder{pump: newPump(p.FPS, p.Keyframe, p.Interactive), grab: g, r: r, w: w}
 	f.ctx, f.cancel = context.WithCancel(context.Background())
 	return f, nil
 }

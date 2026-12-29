@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"bytes"
 	"image"
 	"runtime"
 	"sync"
@@ -23,33 +24,50 @@ func newNV12(w, h int) *nv12 {
 // starting goroutines.
 const parallelPixels = 256 << 10
 
+// bgra is an image covering the part at of the picture's plane.
+type bgra struct {
+	pix    []byte
+	stride int
+	at     image.Rectangle
+}
+
 // convert updates the part of the picture under r from a BGRA image of the
 // same origin: BT.601 limited range, what ffmpeg produces by default for the
 // other pipelines.
 func (p *nv12) convert(src []byte, stride int, r image.Rectangle) {
-	r = image.Rect(r.Min.X&^1, r.Min.Y&^1, (r.Max.X+1)&^1, (r.Max.Y+1)&^1).Intersect(image.Rect(0, 0, p.w, p.h))
+	p.convertFrom(bgra{src, stride, image.Rect(0, 0, p.w, p.h)}, r)
+}
+
+func (p *nv12) convertFrom(src bgra, r image.Rectangle) {
+	r = image.Rect(r.Min.X&^1, r.Min.Y&^1, (r.Max.X+1)&^1, (r.Max.Y+1)&^1).Intersect(image.Rect(0, 0, p.w, p.h)).Intersect(evenInside(src.at))
 	if r.Empty() {
 		return
 	}
 	workers := min(runtime.GOMAXPROCS(0), 4)
 	if r.Dx()*r.Dy() < parallelPixels || workers < 2 {
-		p.rows(src, stride, r)
+		p.rows(src, r)
 		return
 	}
 	var wg sync.WaitGroup
 	band := (r.Dy()/workers + 2) &^ 1
 	for y := r.Min.Y; y < r.Max.Y; y += band {
 		part := image.Rect(r.Min.X, y, r.Max.X, min(y+band, r.Max.Y))
-		wg.Go(func() { p.rows(src, stride, part) })
+		wg.Go(func() { p.rows(src, part) })
 	}
 	wg.Wait()
 }
 
-func (p *nv12) rows(src []byte, stride int, r image.Rectangle) {
+// evenInside is the largest rectangle on even coordinates within r.
+func evenInside(r image.Rectangle) image.Rectangle {
+	return image.Rect((r.Min.X+1)&^1, (r.Min.Y+1)&^1, r.Max.X&^1, r.Max.Y&^1)
+}
+
+func (p *nv12) rows(src bgra, r image.Rectangle) {
 	n := r.Dx()
 	for y := r.Min.Y; y < r.Max.Y; y += 2 {
-		s0 := src[y*stride+r.Min.X*4:][:n*4]
-		s1 := src[(y+1)*stride+r.Min.X*4:][:n*4]
+		row := src.pix[(y-src.at.Min.Y)*src.stride+(r.Min.X-src.at.Min.X)*4:]
+		s0 := row[:n*4]
+		s1 := row[src.stride:][:n*4]
 		y0 := p.pix[y*p.w+r.Min.X:][:n]
 		y1 := p.pix[(y+1)*p.w+r.Min.X:][:n]
 		uv := p.pix[p.w*p.h+y/2*p.w+r.Min.X:][:n]
@@ -68,4 +86,35 @@ func (p *nv12) rows(src []byte, stride int, r image.Rectangle) {
 			uv[x+1] = byte((112*rs - 94*gs - 18*bs + 131584) >> 10)
 		}
 	}
+}
+
+// spans calls f with the parts of pix that hold r, rounded outwards.
+func (p *nv12) spans(r image.Rectangle, f func(part []byte) bool) bool {
+	r = image.Rect(r.Min.X&^1, r.Min.Y&^1, (r.Max.X+1)&^1, (r.Max.Y+1)&^1).Intersect(image.Rect(0, 0, p.w, p.h))
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		if !f(p.pix[y*p.w+r.Min.X:][:r.Dx()]) {
+			return false
+		}
+	}
+	for y := r.Min.Y / 2; y < r.Max.Y/2; y++ {
+		if !f(p.pix[(p.h+y)*p.w+r.Min.X:][:r.Dx()]) {
+			return false
+		}
+	}
+	return true
+}
+
+// copyOf appends the part of the picture under r to b.
+func (p *nv12) copyOf(b []byte, r image.Rectangle) []byte {
+	p.spans(r, func(part []byte) bool { b = append(b, part...); return true })
+	return b
+}
+
+// equals reports whether the part under r is still what copyOf returned.
+func (p *nv12) equals(b []byte, r image.Rectangle) bool {
+	return p.spans(r, func(part []byte) bool {
+		same := len(b) >= len(part) && bytes.Equal(b[:len(part)], part)
+		b = b[min(len(part), len(b)):]
+		return same
+	})
 }

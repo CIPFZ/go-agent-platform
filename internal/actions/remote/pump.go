@@ -12,8 +12,10 @@ import (
 type grabber interface {
 	// Next waits up to timeout for a change and applies it to the picture.
 	Next(timeout time.Duration) (changed bool, err error)
-	// Picture is the current picture. Its size never changes.
-	Picture() *nv12
+	// Size of the picture; it never changes.
+	Size() (w, h int)
+	// WriteTo writes the picture (NV12).
+	WriteTo(w io.Writer) (int64, error)
 	Close()
 }
 
@@ -62,6 +64,10 @@ var settle = []time.Duration{100 * time.Millisecond, 400 * time.Millisecond, 150
 // most fps a second, always the newest content.
 type pump struct {
 	fps int
+	// interactive reports whether the viewer is operating the desktop. The
+	// frame rate is then doubled, up to MaxFPS: what the hand does has to
+	// follow it, while watching is as good at the nominal rate.
+	interactive func() bool
 	// keyframe is signalled when the viewer needs one.
 	keyframe <-chan struct{}
 	// acks is signalled for every frame that left the encoder.
@@ -75,8 +81,17 @@ type pump struct {
 	sending atomic.Bool
 }
 
-func newPump(fps int, keyframe <-chan struct{}) *pump {
-	return &pump{fps: fps, keyframe: keyframe, acks: make(chan struct{}, 64)}
+func newPump(fps int, keyframe <-chan struct{}, interactive func() bool) *pump {
+	return &pump{fps: fps, keyframe: keyframe, interactive: interactive, acks: make(chan struct{}, 64)}
+}
+
+// interval is the shortest time between two frames at the moment.
+func (p *pump) interval() time.Duration {
+	fps := p.fps
+	if p.interactive != nil && p.interactive() {
+		fps = max(fps, min(2*fps, MaxFPS))
+	}
+	return time.Second / time.Duration(fps)
 }
 
 // ack reports that a frame left the encoder.
@@ -95,22 +110,21 @@ func (p *pump) stalled(d time.Duration) bool {
 }
 
 func (p *pump) run(ctx context.Context, g grabber, w io.Writer) error {
-	pic := g.Picture()
-	if _, err := w.Write(ivfHeader(pic.w, pic.h)); err != nil {
+	width, height := g.Size()
+	if _, err := w.Write(ivfHeader(width, height)); err != nil {
 		return err
 	}
 	var (
-		interval = time.Second / time.Duration(p.fps)
-		start    time.Time   // of the first frame; zero before it
-		due      time.Time   // when the next frame may be written
-		wrote    time.Time   // when the last frame was written
-		keyed    time.Time   // when the last keyframe was
-		inside   []time.Time // when each frame inside the encoder was written
-		have     bool        // the picture holds the desktop
-		wantKey  bool        // the viewer asked for a keyframe
-		repeats  int         // of the last picture so far
-		tick     int64
-		head     [ivfFrameHeader]byte
+		start   time.Time   // of the first frame; zero before it
+		due     time.Time   // when the next frame may be written
+		wrote   time.Time   // when the last frame was written
+		keyed   time.Time   // when the last keyframe was
+		inside  []time.Time // when each frame inside the encoder was written
+		have    bool        // the picture holds the desktop
+		wantKey bool        // the viewer asked for a keyframe
+		repeats int         // of the last picture so far
+		tick    int64
+		head    [ivfFrameHeader]byte
 	)
 	acked := func() {
 		if len(inside) > 0 {
@@ -188,7 +202,7 @@ func (p *pump) run(ctx context.Context, g grabber, w io.Writer) error {
 				keyed, wantKey = now, false
 			}
 		}
-		binary.LittleEndian.PutUint32(head[:], uint32(len(pic.pix)))
+		binary.LittleEndian.PutUint32(head[:], uint32(width*height*3/2))
 		binary.LittleEndian.PutUint64(head[4:], uint64(tick))
 		inside = append(inside, now)
 		p.setOldest(inside)
@@ -198,13 +212,13 @@ func (p *pump) run(ctx context.Context, g grabber, w io.Writer) error {
 		// the desktop can take most of an interval by itself (13 ms where
 		// Windows renders in software), and waiting out a whole interval
 		// after every late frame halved the rate.
-		if due = due.Add(interval); due.Before(now) {
+		if due = due.Add(p.interval()); due.Before(now) {
 			due = now
 		}
 		if _, err := w.Write(head[:]); err != nil {
 			return err
 		}
-		if _, err := w.Write(pic.pix); err != nil {
+		if _, err := g.WriteTo(w); err != nil {
 			return err
 		}
 		p.frames.Add(1)

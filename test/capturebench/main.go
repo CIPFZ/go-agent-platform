@@ -80,7 +80,7 @@ func main() {
 		defer d.Close()
 		changes := 0
 		for end := time.Now().Add(2 * time.Second); time.Now().Before(end); {
-			if ok, err := d.Next(100*time.Millisecond, func([]byte, int, []win.RECT) {}); err != nil {
+			if ok, err := d.Next(100*time.Millisecond, nil, func([]byte, int, []win.RECT) {}); err != nil {
 				log.Fatal(err)
 			} else if ok {
 				changes++

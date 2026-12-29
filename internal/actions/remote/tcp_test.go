@@ -31,6 +31,9 @@ func TestSessionOverTCP(t *testing.T) {
 	for range 10 {
 		<-v.packets
 	}
+	if !strings.Contains(res.SDP, playoutDelayURI) {
+		t.Log("the test viewer does not offer the playout delay extension")
+	}
 	<-v.open
 	v.send(v.input, `{"t":"kd","c":"KeyA"}`)
 	v.send(v.input, `{"t":"ku","c":"KeyA"}`)
