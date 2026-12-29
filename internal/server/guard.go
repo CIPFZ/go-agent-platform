@@ -38,9 +38,9 @@ func (s *Server) guard(next http.Handler) http.Handler {
 	})
 }
 
-// hostName returns the host of a Host header value without port, brackets
+// HostName returns the host of a Host header value without port, brackets
 // or IPv6 zone, in lower case.
-func hostName(hostport string) string {
+func HostName(hostport string) string {
 	h := hostport
 	if host, _, err := net.SplitHostPort(hostport); err == nil {
 		h = host
@@ -55,7 +55,7 @@ func hostName(hostport string) string {
 // checkHost accepts an address, localhost and the names in
 // Options.AllowedHosts. A request without Host (HTTP/1.0) is not a browser's.
 func (s *Server) checkHost(r *http.Request) *protocol.Error {
-	h := hostName(r.Host)
+	h := HostName(r.Host)
 	if h == "" || h == "localhost" || net.ParseIP(h) != nil || s.hosts[h] {
 		return nil
 	}

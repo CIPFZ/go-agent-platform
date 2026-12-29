@@ -112,7 +112,7 @@ func New(opts Options, routes []*Route) *Server {
 	s.base, s.abort = context.WithCancelCause(context.Background())
 	s.hosts = map[string]bool{}
 	for _, h := range opts.AllowedHosts {
-		if h = hostName(h); h != "" {
+		if h = HostName(h); h != "" {
 			s.hosts[h] = true
 		}
 	}

@@ -375,10 +375,18 @@ func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit 
 					status(Status{Capture: c.capture, Encoder: c.encoder})
 				}
 				last = now
-				if feed != nil && pkt.Marker {
-					feed.pump.ack()
+				if feed == nil {
+					emit(pkt)
+				} else {
+					// The frame counts as done once the network took it, so
+					// that a slow one slows the pump down.
+					feed.pump.sending.Store(true)
+					emit(pkt)
+					feed.pump.sending.Store(false)
+					if pkt.Marker {
+						feed.pump.ack()
+					}
 				}
-				emit(pkt)
 			}
 		} else if rerr != nil {
 			var nerr net.Error

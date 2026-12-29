@@ -71,6 +71,8 @@ type pump struct {
 	// desktop.
 	oldest atomic.Int64
 	frames atomic.Uint64
+	// sending is set while encoded video waits for the network.
+	sending atomic.Bool
 }
 
 func newPump(fps int, keyframe <-chan struct{}) *pump {
@@ -128,7 +130,7 @@ func (p *pump) run(ctx context.Context, g grabber, w io.Writer) error {
 			}
 		}
 		now := time.Now()
-		if len(inside) >= maxInFlight && now.Sub(wrote) > ackLost {
+		if len(inside) >= maxInFlight && now.Sub(wrote) > ackLost && !p.sending.Load() {
 			inside = inside[:0]
 		}
 		// While a frame could not be written anyway, let changes gather: the

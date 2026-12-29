@@ -192,6 +192,33 @@ func TestPumpSurvivesLostAcknowledgements(t *testing.T) {
 	})
 }
 
+func TestPumpWaitsForABlockedNetwork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// The network takes nothing for three seconds. Frames sent into it
+		// meanwhile would all be shown late.
+		p := newPump(30, nil)
+		start := time.Now()
+		g := &scriptedGrabber{pic: newNV12(4, 4), period: time.Second / 64, next: start, stop: start.Add(time.Hour)}
+		e := &encoderPipe{p: p, start: start, delay: -1}
+		p.sending.Store(true)
+		time.AfterFunc(3*time.Second, func() { p.sending.Store(false); p.ack(); p.ack() })
+		ctx, cancel := context.WithTimeout(t.Context(), 3100*time.Millisecond)
+		defer cancel()
+		if err := p.run(ctx, g, e); err != nil {
+			t.Fatal(err)
+		}
+		var during int
+		for _, f := range e.frames {
+			if f.at < 3*time.Second {
+				during++
+			}
+		}
+		if during != maxInFlight || len(e.frames) == during {
+			t.Errorf("%d frames while blocked, %d after", during, len(e.frames)-during)
+		}
+	})
+}
+
 func TestPumpKeyframesOnRequest(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		want := make(chan struct{}, 1)

@@ -58,6 +58,9 @@ type Options struct {
 	// UDPPort carries the WebRTC media and data of every session; 0 picks a
 	// free port (tests).
 	UDPPort int
+	// TCPPort also offers the sessions over TCP, for viewers that UDP does
+	// not reach; 0 does not.
+	TCPPort int
 	// IdleRelease ends a session with neither input nor foreground viewing
 	// activity for this long; 0 never does.
 	IdleRelease time.Duration
@@ -113,6 +116,7 @@ type Manager struct {
 	initErr  error
 	api      *webrtc.API
 	mux      *ice.MultiUDPMuxDefault
+	tcpMux   *ice.TCPMuxDefault
 
 	mu     sync.Mutex
 	cur    *session
@@ -159,6 +163,15 @@ func (m *Manager) init() error {
 			m.initErr = protocol.Errorf(protocol.CodeIOFailed, "listen on UDP port %d for the remote desktop: %v", m.o.UDPPort, err)
 			return
 		}
+		networks := []webrtc.NetworkType{webrtc.NetworkTypeUDP4}
+		if m.o.TCPPort != 0 {
+			if m.tcpMux, err = newTCPMux(m.o.TCPPort); err != nil {
+				_ = mux.Close()
+				m.initErr = protocol.Errorf(protocol.CodeIOFailed, "listen on TCP port %d for the remote desktop: %v", m.o.TCPPort, err)
+				return
+			}
+			networks = append(networks, webrtc.NetworkTypeTCP4)
+		}
 		media := &webrtc.MediaEngine{}
 		feedback := []webrtc.RTCPFeedback{{Type: "goog-remb"}, {Type: "ccm", Parameter: "fir"}, {Type: "nack"}, {Type: "nack", Parameter: "pli"}}
 		// Browsers offer several H.264 profiles; whichever is agreed, the
@@ -189,7 +202,10 @@ func (m *Manager) init() error {
 		}
 		var se webrtc.SettingEngine
 		se.SetICEUDPMux(mux)
-		se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+		if m.tcpMux != nil {
+			se.SetICETCPMux(m.tcpMux)
+		}
+		se.SetNetworkTypes(networks)
 		// Browsers hide their addresses behind mDNS names; the connection is
 		// made from their checks against this side's addresses instead.
 		se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
@@ -214,6 +230,9 @@ type OpenRequest struct {
 	Display     int
 	// RemoteAddr is the caller's address, for the session list and audit.
 	RemoteAddr string
+	// Host is the address the caller used for this machine, without port. It
+	// is offered to the caller besides the machine's own addresses.
+	Host string
 }
 
 // OpenResult answers an OpenRequest.
@@ -354,7 +373,7 @@ func (m *Manager) Open(ctx context.Context, r OpenRequest) (*OpenResult, error) 
 	}
 	m.event("remote_open", details)
 	go s.watch()
-	return &OpenResult{SessionID: s.id, SDP: answer, Display: display.Bounds, Scale: display.Scale, FPS: p.FPS,
+	return &OpenResult{SessionID: s.id, SDP: advertise(answer, r.Host), Display: display.Bounds, Scale: display.Scale, FPS: p.FPS,
 		BitrateKbps: p.BitrateKbps, IdleReleaseMS: m.o.IdleRelease.Milliseconds()}, nil
 }
 
@@ -467,6 +486,9 @@ func (m *Manager) Shutdown() {
 	m.releaseDisplay()
 	if m.mux != nil {
 		_ = m.mux.Close()
+	}
+	if m.tcpMux != nil {
+		_ = m.tcpMux.Close()
 	}
 }
 
