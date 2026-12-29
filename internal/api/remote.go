@@ -33,6 +33,7 @@ func (a *API) newRemote(d Deps) *remote.Manager {
 	return remote.New(remote.Options{
 		FFmpeg:         d.FFmpeg,
 		UDPPort:        d.Config.RemoteUDPPort,
+		TCPPort:        d.Config.RemoteTCPPort,
 		IdleRelease:    d.Config.RemoteIdleRelease,
 		Input:          a.input,
 		Screen:         a.screen,
@@ -41,6 +42,7 @@ func (a *API) newRemote(d Deps) *remote.Manager {
 		Secure:         d.RemoteSecure,
 		StateDir:       filepath.Dir(d.Config.JobDir),
 		Desktop:        func() remote.Desktop { return remote.Desktop{Locked: a.session().Locked} },
+		NativeCapture:  d.Config.RemoteNativeCapture,
 		Source:         d.RemoteSource,
 		Loopback:       d.RemoteLoopback,
 		Now:            d.Now,
@@ -91,7 +93,7 @@ func (a *API) remoteOpen(c *server.Call) (any, error) {
 		return nil, err
 	}
 	res, err := a.remote.Open(ctx, remote.OpenRequest{SDP: req.SDP, Holder: req.Holder, ClientID: req.ClientID, FPS: req.FPS,
-		BitrateKbps: req.BitrateKbps, Display: req.Display, RemoteAddr: c.Request.RemoteAddr})
+		BitrateKbps: req.BitrateKbps, Display: req.Display, RemoteAddr: c.Request.RemoteAddr, Host: server.HostName(c.Request.Host)})
 	if err != nil {
 		return nil, a.displayError(err)
 	}

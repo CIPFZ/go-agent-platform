@@ -108,10 +108,15 @@ type viewer struct {
 
 func newViewer(t *testing.T) *viewer {
 	t.Helper()
+	return newViewerOn(t, webrtc.NetworkTypeUDP4)
+}
+
+func newViewerOn(t *testing.T, network webrtc.NetworkType) *viewer {
+	t.Helper()
 	var se webrtc.SettingEngine
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	se.SetIncludeLoopbackCandidate(true)
-	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	se.SetNetworkTypes([]webrtc.NetworkType{network})
 	pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(se)).NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		t.Fatal(err)

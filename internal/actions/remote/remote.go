@@ -17,6 +17,7 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 
 	"github.com/CIPFZ/go-agent-platform/internal/actions/clipboard"
@@ -50,6 +51,12 @@ const (
 	releaseKeysWithin = 2 * time.Second
 )
 
+// playoutDelayURI is the header extension that bounds how long a browser may
+// hold a frame back. With 0 to 0 Chrome shows frames as soon as they are
+// decoded instead of pacing them for smoothness; the page's own hints only
+// set the lower bound.
+const playoutDelayURI = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
+
 // Options configures a Manager.
 type Options struct {
 	// FFmpeg is the resolved ffmpeg executable; empty disables the service.
@@ -57,6 +64,9 @@ type Options struct {
 	// UDPPort carries the WebRTC media and data of every session; 0 picks a
 	// free port (tests).
 	UDPPort int
+	// TCPPort also offers the sessions over TCP, for viewers that UDP does
+	// not reach; 0 does not.
+	TCPPort int
 	// IdleRelease ends a session with neither input nor foreground viewing
 	// activity for this long; 0 never does.
 	IdleRelease time.Duration
@@ -69,6 +79,9 @@ type Options struct {
 	// prompt, which this process can neither capture nor operate; nil means
 	// it never is.
 	Desktop func() Desktop
+	// NativeCapture prefers capturing in this process over letting ffmpeg
+	// capture.
+	NativeCapture bool
 	// Source overrides the ffmpeg pipeline (tests).
 	Source Source
 	// Audio overrides the capture of the desktop's sound (tests).
@@ -109,6 +122,7 @@ type Manager struct {
 	initErr  error
 	api      *webrtc.API
 	mux      *ice.MultiUDPMuxDefault
+	tcpMux   *ice.TCPMuxDefault
 
 	mu     sync.Mutex
 	cur    *session
@@ -122,7 +136,7 @@ func New(o Options) *Manager {
 	}
 	src := o.Source
 	if src == nil {
-		src = newFFmpegSource(o.FFmpeg)
+		src = newFFmpegSource(o.FFmpeg, o.NativeCapture)
 	}
 	aud := o.Audio
 	if aud == nil {
@@ -155,6 +169,15 @@ func (m *Manager) init() error {
 			m.initErr = protocol.Errorf(protocol.CodeIOFailed, "listen on UDP port %d for the remote desktop: %v", m.o.UDPPort, err)
 			return
 		}
+		networks := []webrtc.NetworkType{webrtc.NetworkTypeUDP4}
+		if m.o.TCPPort != 0 {
+			if m.tcpMux, err = newTCPMux(m.o.TCPPort); err != nil {
+				_ = mux.Close()
+				m.initErr = protocol.Errorf(protocol.CodeIOFailed, "listen on TCP port %d for the remote desktop: %v", m.o.TCPPort, err)
+				return
+			}
+			networks = append(networks, webrtc.NetworkTypeTCP4)
+		}
 		media := &webrtc.MediaEngine{}
 		feedback := []webrtc.RTCPFeedback{{Type: "goog-remb"}, {Type: "ccm", Parameter: "fir"}, {Type: "nack"}, {Type: "nack", Parameter: "pli"}}
 		// Browsers offer several H.264 profiles; whichever is agreed, the
@@ -178,6 +201,10 @@ func (m *Manager) init() error {
 			m.initErr = err
 			return
 		}
+		if err := media.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: playoutDelayURI}, webrtc.RTPCodecTypeVideo); err != nil {
+			m.initErr = err
+			return
+		}
 		registry := &interceptor.Registry{}
 		if err := webrtc.RegisterDefaultInterceptors(media, registry); err != nil {
 			m.initErr = err
@@ -185,7 +212,10 @@ func (m *Manager) init() error {
 		}
 		var se webrtc.SettingEngine
 		se.SetICEUDPMux(mux)
-		se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+		if m.tcpMux != nil {
+			se.SetICETCPMux(m.tcpMux)
+		}
+		se.SetNetworkTypes(networks)
 		// Browsers hide their addresses behind mDNS names; the connection is
 		// made from their checks against this side's addresses instead.
 		se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
@@ -210,6 +240,9 @@ type OpenRequest struct {
 	Display     int
 	// RemoteAddr is the caller's address, for the session list and audit.
 	RemoteAddr string
+	// Host is the address the caller used for this machine, without port. It
+	// is offered to the caller besides the machine's own addresses.
+	Host string
 }
 
 // OpenResult answers an OpenRequest.
@@ -350,7 +383,7 @@ func (m *Manager) Open(ctx context.Context, r OpenRequest) (*OpenResult, error) 
 	}
 	m.event("remote_open", details)
 	go s.watch()
-	return &OpenResult{SessionID: s.id, SDP: answer, Display: display.Bounds, Scale: display.Scale, FPS: p.FPS,
+	return &OpenResult{SessionID: s.id, SDP: advertise(answer, r.Host), Display: display.Bounds, Scale: display.Scale, FPS: p.FPS,
 		BitrateKbps: p.BitrateKbps, IdleReleaseMS: m.o.IdleRelease.Milliseconds()}, nil
 }
 
@@ -374,10 +407,16 @@ func (m *Manager) connect(ctx context.Context, s *session, offer string) (string
 	}
 	// Reading RTCP drives the interceptors (retransmissions, reports).
 	go func() {
-		buf := make([]byte, 1500)
 		for {
-			if _, _, err := sender.Read(buf); err != nil {
+			pkts, _, err := sender.ReadRTCP()
+			if err != nil {
 				return
+			}
+			for _, pkt := range pkts {
+				switch pkt.(type) {
+				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+					s.requestKeyframe()
+				}
 			}
 		}
 	}()
@@ -409,6 +448,11 @@ func (m *Manager) connect(ctx context.Context, s *session, offer string) (string
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
 		return "", protocol.Errorf(protocol.CodeInvalidRequest, "sdp cannot be answered (it must offer H.264 video): %v", err)
+	}
+	for _, e := range sender.GetParameters().HeaderExtensions {
+		if e.URI == playoutDelayURI {
+			s.playoutDelayID = uint8(e.ID)
+		}
 	}
 	gathered := webrtc.GatheringCompletePromise(pc)
 	if err := pc.SetLocalDescription(answer); err != nil {
@@ -457,6 +501,9 @@ func (m *Manager) Shutdown() {
 	m.releaseDisplay()
 	if m.mux != nil {
 		_ = m.mux.Close()
+	}
+	if m.tcpMux != nil {
+		_ = m.tcpMux.Close()
 	}
 }
 

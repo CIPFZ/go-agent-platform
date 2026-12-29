@@ -20,6 +20,9 @@
   #stage { position: fixed; top: 36px; left: 0; right: 0; bottom: 0; overflow: auto; outline: none; }
   body.hidebar #stage { top: 0; }
   video { display: block; background: #000; user-select: none; -webkit-user-select: none; }
+  /* Small changes, drawn over the video at once; takes no events. */
+  #tiles { position: absolute; pointer-events: none; }
+  #tiles[hidden] { display: none; }
   /* Holds the keyboard focus so a local input method can compose; its text is sent as typed text. */
   #ime { position: fixed; left: 8px; bottom: 8px; width: 2px; height: 20px; padding: 0; border: 0; outline: none; resize: none; opacity: 0; font-size: 16px; pointer-events: none; overflow: hidden; }
   #veil { position: fixed; inset: 36px 0 0 0; display: flex; align-items: center; justify-content: center; background: rgba(11, 13, 16, .86); z-index: 5; text-align: center; padding: 24px; }
@@ -65,12 +68,12 @@
   <button id="full" title="全屏。未被浏览器捕获的组合键，可用“发送按键”菜单发送。">全屏</button>
   <button id="release" title="结束使用，让别人可以使用这台机器">释放</button>
 </div>
-<div id="stage"><video id="video" autoplay playsinline muted></video><audio id="audio" autoplay></audio><textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="键盘输入"></textarea></div>
+<div id="stage"><video id="video" autoplay playsinline muted></video><canvas id="tiles" width="0" height="0"></canvas><audio id="audio" autoplay></audio><textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="键盘输入"></textarea></div>
 <div id="veil"><div id="card"></div></div>
 <script>
 'use strict';
 const $ = (id) => document.getElementById(id);
-const video = $('video'), stage = $('stage'), veil = $('veil'), card = $('card'), stateEl = $('state'), ime = $('ime');
+const video = $('video'), tileCanvas = $('tiles'), stage = $('stage'), veil = $('veil'), card = $('card'), stateEl = $('state'), ime = $('ime');
 const focusInput = () => ime.focus({ preventScroll: true });
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 const store = (s, k, v) => { try { if (v === undefined) return s.getItem(k); s.setItem(k, v); } catch (e) { return null; } };
@@ -79,7 +82,7 @@ if (!clientId) { clientId = Array.from(crypto.getRandomValues(new Uint8Array(12)
 const query = new URLSearchParams(location.search);
 // /remote/?name=NAME&auto connects without asking, for a bookmark.
 let holder = (query.get('name') || store(localStorage, 'vmagent.holder') || '').trim().slice(0, 32);
-let pc = null, chInput = null, chPointer = null, chControl = null;
+let pc = null, chInput = null, chPointer = null, chControl = null, chTiles = null;
 let session = null;          // result of POST /v1/remote/sessions
 let wanted = false;          // the user wants to be connected
 let retryTimer = 0, statsTimer = 0, viewingTimer = 0, status = {}, lastStats = null, cursorMsg = null;
@@ -106,7 +109,8 @@ function teardown() {
   clearInterval(statsTimer); statsTimer = 0;
   clearInterval(viewingTimer); viewingTimer = 0;
   if (pc) { pc.onconnectionstatechange = null; try { pc.close(); } catch (e) {} }
-  pc = chInput = chPointer = chControl = null; session = null; down.clear(); lastStats = null;
+  pc = chInput = chPointer = chControl = chTiles = null; session = null; down.clear(); lastStats = null;
+  resetTiles();
 }
 
 function retry(ms) { clearTimeout(retryTimer); if (wanted) retryTimer = setTimeout(connect, ms); }
@@ -157,6 +161,10 @@ async function connect() {
   chInput = pc.createDataChannel('input');
   chPointer = pc.createDataChannel('pointer', { ordered: false, maxRetransmits: 0 });
   chControl = pc.createDataChannel('control');
+  chTiles = pc.createDataChannel('tiles');
+  chTiles.binaryType = 'arraybuffer';
+  chTiles.onmessage = (e) => { if (me === pc) onTileMessage(e.data); };
+  watchFrames(me);
   chControl.onopen = () => {
     if (me !== pc) return;
     reportViewing();
@@ -249,6 +257,10 @@ function layoutPicture() {
   const top = mode === 'pixel' ? 0 : Math.max(0, (stage.clientHeight - h * k) / 2);
   video.style.marginLeft = Math.max(0, Math.round((bounds.left + left) * dpr) / dpr - bounds.left) + 'px';
   video.style.marginTop = Math.max(0, Math.round((bounds.top + top) * dpr) / dpr - bounds.top) + 'px';
+  // The tiles lie exactly on the picture, pixel for pixel.
+  if (tileCanvas.width !== w || tileCanvas.height !== h) { tileCanvas.width = w; tileCanvas.height = h; }
+  tileCanvas.style.width = video.style.width; tileCanvas.style.height = video.style.height;
+  tileCanvas.style.left = video.style.marginLeft; tileCanvas.style.top = video.style.marginTop;
   applyCursor();
 }
 new ResizeObserver(layoutPicture).observe(stage);
@@ -275,6 +287,67 @@ function remotePoint(e) {
   const x = Math.round((e.clientX - p.left) / p.k * (d.w / (video.videoWidth || d.w)));
   const y = Math.round((e.clientY - p.top) / p.k * (d.h / (video.videoHeight || d.h)));
   return { x: d.x + Math.min(Math.max(x, 0), d.w - 1), y: d.y + Math.min(Math.max(y, 0), d.h - 1) };
+}
+
+// --- small changes, sent as images instead of video (internal/actions/remote/tiles.go)
+// A tile is drawn at once. It is removed when the video frame that contains
+// it, or what replaced it, is on the screen: known by the frame's timestamp.
+let tileWork = Promise.resolve(), tilesOn = false, shownFrame = null;
+let tileErasures = [];   // waiting for their frame
+let recentTiles = [];    // drawn while an erasure waits: it may not take these
+let shownTiles = [];     // what is on the canvas; without any it is hidden, to cost nothing over moving video
+function resetTiles() {
+  tilesOn = false; shownFrame = null; tileErasures = []; recentTiles = []; shownTiles = []; tileCanvas.hidden = true;
+  tileCanvas.getContext('2d').clearRect(0, 0, tileCanvas.width, tileCanvas.height);
+}
+function onTileMessage(data) {
+  const d = new DataView(data), me = pc;
+  const rect = (o) => [d.getUint16(o), d.getUint16(o + 2), d.getUint16(o + 4), d.getUint16(o + 6)];
+  if (d.getUint8(0) === 1) {
+    const tile = { seq: d.getUint32(1), rect: rect(5), image: null };
+    const image = createImageBitmap(new Blob([new Uint8Array(data, 13)], { type: 'image/png' }));
+    // Messages take effect in order although images are decoded aside.
+    tileWork = tileWork.then(async () => { tile.image = await image; if (me === pc) drawTile(tile); }).catch(() => {});
+  } else if (d.getUint8(0) === 2) {
+    const erasure = { before: d.getUint32(1), frame: d.getUint32(5), now: d.getUint8(9) === 1, rects: [], since: performance.now() };
+    for (let o = 10; o + 8 <= data.byteLength; o += 8) erasure.rects.push(rect(o));
+    tileWork = tileWork.then(() => { if (me === pc) { tileErasures.push(erasure); eraseTiles(); } });
+  }
+}
+const covers = (a, b) => a[0] <= b[0] && a[1] <= b[1] && a[0] + a[2] >= b[0] + b[2] && a[1] + a[3] >= b[1] + b[3];
+function drawTile(tile) {
+  tileCanvas.getContext('2d').drawImage(tile.image, tile.rect[0], tile.rect[1]);
+  shownTiles = shownTiles.filter((t) => !covers(tile.rect, t.rect));
+  shownTiles.push(tile); tileCanvas.hidden = false;
+  if (tileErasures.length) recentTiles.push(tile);
+}
+function eraseTiles() {
+  const g = tileCanvas.getContext('2d');
+  while (tileErasures.length) {
+    const e = tileErasures[0];
+    // Timestamps wrap around. Without the frame (a hidden page shows none) give up waiting after a second.
+    const shown = shownFrame !== null && ((shownFrame - e.frame) | 0) >= 0;
+    if (!e.now && !shown && performance.now() - e.since < 1000) return;
+    tileErasures.shift();
+    for (const r of e.rects) g.clearRect(r[0], r[1], r[2], r[3]);
+    const hit = (t) => e.rects.some((r) => t.rect[0] < r[0] + r[2] && r[0] < t.rect[0] + t.rect[2] && t.rect[1] < r[1] + r[3] && r[1] < t.rect[1] + t.rect[3]);
+    recentTiles = recentTiles.filter((t) => t.seq >= e.before);
+    shownTiles = shownTiles.filter((t) => t.seq >= e.before || !e.rects.some((r) => covers(r, t.rect)));
+    for (const t of recentTiles) if (hit(t)) g.drawImage(t.image, t.rect[0], t.rect[1]);
+  }
+  recentTiles = [];
+  tileCanvas.hidden = shownTiles.length === 0;
+}
+function onFrameShown(meta) {
+  if (meta.rtpTimestamp === undefined) return;   // this browser cannot tell frames apart: video only
+  shownFrame = meta.rtpTimestamp;
+  if (!tilesOn && chTiles && chTiles.readyState === 'open') { tilesOn = true; chTiles.send('on'); }
+  eraseTiles();
+}
+function watchFrames(me) {
+  if (!video.requestVideoFrameCallback) return;
+  const next = (now, meta) => { if (me !== pc) return; onFrameShown(meta); video.requestVideoFrameCallback(next); };
+  video.requestVideoFrameCallback(next);
 }
 
 // --- the remote pointer shape, drawn by this browser so it moves without video delay
@@ -491,7 +564,7 @@ async function stats() {
     decoded: v.framesDecoded, dropped: v.framesDropped, lost: v.packetsLost, decoder: v.decoderImplementation || '',
     buffer_ms: emitted > 0 ? Math.round((v.jitterBufferDelay - prev.delay) / emitted * 1000) : 0, rtt_ms: rtt === null ? null : Math.round(rtt * 1000),
     audio_packets: au ? au.packetsReceived : 0, audio_level: au && au.audioLevel !== undefined ? Math.round(au.audioLevel * 1000) / 1000 : null };
-  const capture = { dda: '桌面复制', gdi: 'GDI（无活动显示器，约 16 帧）', lock: '锁屏界面' }[status.capture] || status.capture || '';
+  const capture = { native: '桌面复制（原生）', dda: '桌面复制', gdi: 'GDI（无活动显示器，约 16 帧）', lock: '锁屏界面' }[status.capture] || status.capture || '';
   const pixelScale = Math.round(picture().k * (window.devicePixelRatio || 1) * 100);
   setState(holder + ' · ' + (s.width || '?') + '×' + (s.height || '?') + ' · 像素 ' + pixelScale + '% · ' + Math.round(s.fps) + ' 帧 · ' + (s.kbps / 1000).toFixed(1) + ' Mbps' +
     (s.rtt_ms === null ? '' : ' · 往返 ' + s.rtt_ms + ' ms') + ' · 缓冲 ' + s.buffer_ms + ' ms' + (capture ? ' · ' + capture : '') + (status.encoder ? ' / ' + status.encoder : ''),

@@ -26,11 +26,46 @@ type Params struct {
 	BitrateKbps int
 	// Display is the captured monitor in API coordinates.
 	Display protocol.Rect
+	// Keyframe is signalled when the viewer cannot continue without a
+	// keyframe. A source that only sends them periodically ignores it.
+	Keyframe <-chan struct{}
+	// Interactive reports whether the viewer is operating the desktop at the
+	// moment, when a source may raise the frame rate; nil means never.
+	Interactive func() bool
+	// BeforeInput is run right before every input that may change what the
+	// desktop shows; a source can hook into it. It may be nil.
+	BeforeInput *InputHook
+	// tiles shows small changes over the video; nil if the viewer cannot.
+	tiles *tileSender
+}
+
+// InputHook calls a function that can be set and removed at any time.
+type InputHook struct{ f atomic.Pointer[func()] }
+
+func (h *InputHook) set(f func()) {
+	if h != nil {
+		h.f.Store(&f)
+	}
+}
+
+func (h *InputHook) clear() {
+	if h != nil {
+		h.f.Store(nil)
+	}
+}
+
+func (h *InputHook) run() {
+	if h != nil {
+		if f := h.f.Load(); f != nil {
+			(*f)()
+		}
+	}
 }
 
 // Status is what the source is currently doing.
 type Status struct {
-	// Capture is "dda" (Desktop Duplication) or "gdi".
+	// Capture is "native" (Desktop Duplication by this process), "dda"
+	// (Desktop Duplication by ffmpeg) or "gdi".
 	Capture string `json:"capture"`
 	Encoder string `json:"encoder"`
 }
@@ -48,12 +83,16 @@ type candidate struct {
 	name    string
 	capture string
 	encoder string
-	// live candidates need a display the compositor is presenting to.
+	// live candidates need a display the compositor is presenting to. Those
+	// with grab find out by themselves instead of asking displayActive.
 	live bool
 	// needs are the ffmpeg encoder and filter names the candidate uses.
 	needs []string
 	args  func(p Params) []string
 	env   func(env []string) []string
+	// grab captures in this process; ffmpeg then only encodes what it is
+	// given on its standard input.
+	grab func(p Params) (grabber, error)
 }
 
 // Timing of the ffmpeg pipeline supervision.
@@ -71,6 +110,9 @@ type ffmpegSource struct {
 	ffmpeg        string
 	candidates    []candidate
 	displayActive func() bool
+	// displayOn keeps the display on while the source runs; nil leaves that
+	// to the power settings.
+	displayOn func() (release func())
 
 	mu      sync.Mutex
 	probed  bool
@@ -78,8 +120,17 @@ type ffmpegSource struct {
 	bad     map[string]time.Time
 }
 
-func newFFmpegSource(ffmpeg string) *ffmpegSource {
-	return &ffmpegSource{ffmpeg: ffmpeg, candidates: platformCandidates(), displayActive: platformDisplayActive, bad: map[string]time.Time{}}
+// NewSource is the source a Manager uses by default; it is exported for the
+// capture benchmark (test/capturebench).
+func NewSource(ffmpeg string, native bool) Source { return newFFmpegSource(ffmpeg, native) }
+
+func newFFmpegSource(ffmpeg string, native bool) *ffmpegSource {
+	s := &ffmpegSource{ffmpeg: ffmpeg, candidates: platformCandidates(), displayActive: platformDisplayActive, bad: map[string]time.Time{}}
+	if native && len(s.candidates) > 0 {
+		s.candidates = append(nativeCandidates(), s.candidates...)
+		s.displayOn = keepDisplayOn
+	}
+	return s
 }
 
 func (s *ffmpegSource) Available() error {
@@ -144,7 +195,7 @@ func (s *ffmpegSource) pick(active bool) *candidate {
 	for pass := 0; pass < 2; pass++ {
 		for i := range s.candidates {
 			c := &s.candidates[i]
-			if c.live == (pass == 0) && (active || !c.live) && s.usable(*c, now) {
+			if c.live == (pass == 0) && (active || !c.live || c.grab != nil) && s.usable(*c, now) {
 				return c
 			}
 		}
@@ -156,6 +207,18 @@ func (s *ffmpegSource) markBad(c *candidate) {
 	s.mu.Lock()
 	s.bad[c.name] = time.Now().Add(candidateRetry)
 	s.mu.Unlock()
+}
+
+// retryNative lets the candidates that capture in this process try again,
+// because the display they may have failed on has changed.
+func (s *ffmpegSource) retryNative() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.candidates {
+		if c.grab != nil {
+			delete(s.bad, c.name)
+		}
+	}
 }
 
 type outcome int
@@ -172,6 +235,9 @@ func (s *ffmpegSource) Run(ctx context.Context, p Params, emit func(*rtp.Packet)
 		return err
 	}
 	s.probe(ctx)
+	if s.displayOn != nil {
+		defer s.displayOn()()
+	}
 	failures := 0
 	var lastErr error
 	for ctx.Err() == nil {
@@ -189,6 +255,7 @@ func (s *ffmpegSource) Run(ctx context.Context, p Params, emit func(*rtp.Packet)
 			return nil
 		case outcomeSwitched:
 			failures = 0
+			s.retryNative()
 		case outcomeNoStart:
 			log.Printf("vm-agent: remote: %s did not start: %v", c.name, err)
 			lastErr = fmt.Errorf("%s: %w", c.name, err)
@@ -243,6 +310,13 @@ func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit 
 	// decoding at any of them.
 	args = append(args, "-bsf:v", "dump_extra=freq=keyframe", "-f", "rtp", "rtp://127.0.0.1:"+strconv.Itoa(port)+"?pkt_size=1200")
 	cmd := exec.Command(s.ffmpeg, args...)
+	var feed *feeder
+	if c.grab != nil {
+		if feed, err = newFeeder(c, p, cmd); err != nil {
+			return outcomeNoStart, err
+		}
+		defer feed.stop()
+	}
 	cmd.Env = os.Environ()
 	if c.env != nil {
 		cmd.Env = c.env(cmd.Env)
@@ -255,6 +329,10 @@ func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit 
 	}
 	exited := make(chan error, 1)
 	go func() { exited <- tree.Wait() }()
+	var fed <-chan error
+	if feed != nil {
+		fed = feed.start()
+	}
 	stop := func() {
 		_ = tree.Kill()
 		<-exited
@@ -266,6 +344,9 @@ func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit 
 	watchCtx, stopWatch := context.WithCancel(ctx)
 	defer stopWatch()
 	go func() {
+		if c.grab != nil {
+			return
+		}
 		t := time.NewTicker(displayCheckPeriod)
 		defer t.Stop()
 		differ := 0
@@ -288,6 +369,7 @@ func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit 
 	started := time.Now()
 	var first, last time.Time
 	buf := make([]byte, 2048)
+	size := 0 // of the current frame
 	for {
 		select {
 		case <-ctx.Done():
@@ -296,6 +378,19 @@ func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit 
 		case werr := <-exited:
 			err := fmt.Errorf("ffmpeg exited: %s", firstLine(stderr.String(), werr))
 			if first.IsZero() {
+				return outcomeNoStart, err
+			}
+			return outcomeFailed, err
+		case err := <-fed:
+			// The encoder going away also ends the feed; its own exit says
+			// more about why.
+			select {
+			case werr := <-exited:
+				err = fmt.Errorf("ffmpeg exited: %s", firstLine(stderr.String(), werr))
+			case <-time.After(200 * time.Millisecond):
+				stop()
+			}
+			if first.IsZero() || errors.Is(err, errNotComposed) {
 				return outcomeNoStart, err
 			}
 			return outcomeFailed, err
@@ -312,7 +407,20 @@ func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit 
 					status(Status{Capture: c.capture, Encoder: c.encoder})
 				}
 				last = now
-				emit(pkt)
+				if feed == nil {
+					emit(pkt)
+				} else {
+					// The frame counts as done once the network took it, so
+					// that a slow one slows the pump down.
+					feed.pump.sending.Store(true)
+					emit(pkt)
+					feed.pump.sending.Store(false)
+					size += len(pkt.Payload)
+					if pkt.Marker {
+						feed.pump.ack(pkt.Timestamp, size) // as emit renumbered it
+						size = 0
+					}
+				}
 			}
 		} else if rerr != nil {
 			var nerr net.Error
@@ -325,7 +433,7 @@ func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit 
 		case first.IsZero() && now.Sub(started) > firstPacketTimeout:
 			stop()
 			return outcomeNoStart, fmt.Errorf("no video within %s: %s", firstPacketTimeout, firstLine(stderr.String(), nil))
-		case !first.IsZero() && now.Sub(last) > stallTimeout:
+		case !first.IsZero() && now.Sub(last) > stallTimeout && (feed == nil || feed.pump.stalled(stallTimeout)):
 			stop()
 			return outcomeFailed, fmt.Errorf("video stalled for %s: %s", stallTimeout, firstLine(stderr.String(), nil))
 		case !first.IsZero() && mismatch.Load():

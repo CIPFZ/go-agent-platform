@@ -29,6 +29,9 @@ const (
 	// wheelPerPixel converts a browser wheel delta in CSS pixels (100 per
 	// mouse notch) to wheel delta units (120 per notch).
 	wheelPerPixel = 1.2
+	// interactiveFor is how long after an input the desktop counts as being
+	// operated.
+	interactiveFor = time.Second
 )
 
 // message is one data channel message from the page. T is the type:
@@ -53,6 +56,9 @@ type session struct {
 	remote   string
 	started  time.Time
 	params   Params
+	keyframe chan struct{}
+	// playoutDelayID is the negotiated id of the extension, 0 for none.
+	playoutDelayID uint8
 	// vsize and scale are what a virtual monitor is given.
 	vsize protocol.Rect
 	scale float64
@@ -88,6 +94,8 @@ type session struct {
 	audioOn                  atomic.Bool
 
 	packets, frames, keyEvents, mouseEvents atomic.Uint64
+	// operated is when the last input arrived, in Unix nanoseconds.
+	operated atomic.Int64
 }
 
 func newSession(m *Manager, r OpenRequest, p Params) *session {
@@ -96,6 +104,11 @@ func newSession(m *Manager, r OpenRequest, p Params) *session {
 		params: p, ctx: ctx, cancel: cancel, events: make(chan message, eventBacklog), done: make(chan struct{}),
 		state: "connecting", keys: map[string]input.Key{}, buttons: map[input.Button]bool{}}
 	s.lastInput = s.started
+	s.keyframe = make(chan struct{}, 1)
+	s.params.Keyframe = s.keyframe
+	s.params.Interactive = s.interactive
+	s.params.BeforeInput = &InputHook{}
+	s.params.tiles = &tileSender{}
 	go s.inputWorker()
 	return s
 }
@@ -223,7 +236,18 @@ func (s *session) setStatus(st Status) {
 	s.mu.Lock()
 	s.status = st
 	s.mu.Unlock()
+	if st.Capture != "native" {
+		s.params.tiles.reset() // nothing else clears them
+	}
 	s.send(map[string]any{"t": "status", "capture": st.Capture, "encoder": st.Encoder})
+}
+
+// requestKeyframe passes on that the viewer lost the picture.
+func (s *session) requestKeyframe() {
+	select {
+	case s.keyframe <- struct{}{}:
+	default:
+	}
 }
 
 // secureVideo has the helper capture the lock screen and forwards the RTP
@@ -334,13 +358,29 @@ func (s *session) emit(pkt *rtp.Packet) {
 	if pkt.Marker {
 		s.frames.Add(1)
 	}
+	if s.playoutDelayID != 0 {
+		_ = pkt.SetExtension(s.playoutDelayID, []byte{0, 0, 0}) // no less and no more than 0
+	}
 	_ = s.track.WriteRTP(pkt)
+}
+
+// interactive reports whether the person is operating the desktop right now.
+func (s *session) interactive() bool {
+	t := s.operated.Load()
+	return t != 0 && time.Since(time.Unix(0, t)) < interactiveFor
 }
 
 func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 	switch dc.Label() {
 	case "input", "pointer":
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) { s.enqueue(msg.Data) })
+	case "tiles":
+		// The page says when it can show tiles in step with the video.
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+			if string(msg.Data) == "on" {
+				s.params.tiles.attach(dc)
+			}
+		})
 	case "control":
 		dc.OnOpen(func() {
 			s.mu.Lock()
@@ -407,6 +447,7 @@ func (s *session) enqueue(data []byte) {
 	if json.Unmarshal(data, &msg) != nil {
 		return
 	}
+	s.operated.Store(time.Now().UnixNano())
 	select {
 	case s.events <- msg:
 	default:
@@ -474,6 +515,10 @@ func (s *session) apply(msg message) {
 	if s.secure() {
 		s.applySecure(msg)
 		return
+	}
+	switch msg.T {
+	case "kd", "tx", "md", "mu", "mw":
+		s.params.BeforeInput.run()
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
 	defer cancel()

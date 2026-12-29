@@ -19,8 +19,6 @@ func hideWindow(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
 }
 
-func kbps(p Params) string { return strconv.Itoa(p.BitrateKbps) + "k" }
-
 // keyframes asks for a keyframe every two seconds of time: ffmpeg cannot
 // produce one on demand, so this bounds how long a viewer waits after
 // joining or after loss. An interval counted in frames (-g) would stretch
@@ -80,14 +78,6 @@ func qsv(p Params) []string {
 func x264(p Params) []string {
 	return join([]string{"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"}, keyframes("-forced-idr"),
 		[]string{"-b:v", kbps(p), "-maxrate", kbps(p), "-bufsize", strconv.Itoa(p.BitrateKbps/2) + "k"})
-}
-
-func join(parts ...[]string) []string {
-	var out []string
-	for _, p := range parts {
-		out = append(out, p...)
-	}
-	return out
 }
 
 // highDPI makes ffmpeg DPI aware so gdigrab works in physical pixels at
