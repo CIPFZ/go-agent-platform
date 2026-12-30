@@ -310,7 +310,7 @@ func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit 
 	args := append([]string{"-hide_banner", "-loglevel", "error", "-nostdin"}, c.args(p)...)
 	// Parameter sets travel with every keyframe so a viewer can start
 	// decoding at any of them.
-	args = append(args, "-bsf:v", "dump_extra=freq=keyframe", "-f", "rtp", "rtp://127.0.0.1:"+strconv.Itoa(port)+"?pkt_size=1200")
+	args = append(args, "-bsf:v", H264Filters, "-f", "rtp", "rtp://127.0.0.1:"+strconv.Itoa(port)+"?pkt_size=1200")
 	cmd := exec.Command(s.ffmpeg, args...)
 	var feed *feeder
 	if c.grab != nil {

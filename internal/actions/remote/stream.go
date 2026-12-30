@@ -459,7 +459,11 @@ func (st *stream) audio() {
 		if err == nil || st.ctx.Err() != nil {
 			return
 		}
-		logf("audio: %v", err)
+		// Everyone who joins tries again; a machine without sound says so once.
+		msg := err.Error()
+		if last := st.m.audioErr.Swap(&msg); last == nil || *last != msg {
+			logf("audio: %v", err)
+		}
 		// The source has already tried to recover. Unlock can happen
 		// during those attempts or after the source gives up.
 		if !startedLocked && !st.m.locked() {

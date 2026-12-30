@@ -54,7 +54,7 @@
   <button id="take" hidden></button>
   <span id="people" hidden></span>
   <span id="state">未连接</span>
-  <select id="keys" title="发送组合键">
+  <select id="keys" title="发送组合键" disabled>
     <option value="">发送按键…</option>
     <option value="MetaLeft">Win</option>
     <option value="ControlLeft+ShiftLeft+Escape">Ctrl+Shift+Esc（任务管理器）</option>
@@ -126,7 +126,29 @@ function teardown() {
   clearInterval(viewingTimer); viewingTimer = 0;
   if (pc) { pc.onconnectionstatechange = null; try { pc.close(); } catch (e) {} }
   pc = chInput = chPointer = chControl = chTiles = null; session = null; down.clear(); lastStats = null;
+  hadControl = wanted && (hadControl || operating());
   resetTiles(); setControl(null);
+}
+
+// The connection does not answer. As soon as the agent can be reached again,
+// connect anew: the old connection may take much longer to come back, if at
+// all. Until then the last picture stays.
+let recovering = null;
+async function recover(me) {
+  if (recovering === me) return;
+  recovering = me;
+  const lost = () => me === pc && wanted && me.connectionState !== 'connected';
+  const wait = () => new Promise((done) => setTimeout(done, 1000));
+  setState('网络中断，正在重连…', true);
+  await wait();
+  while (lost()) {
+    try {
+      await api('/v1/remote/sessions', { signal: AbortSignal.timeout(3000) });
+      if (lost()) connect();
+      break;
+    } catch (e) { await wait(); }
+  }
+  if (recovering === me) recovering = null;
 }
 
 function retry(ms) { clearTimeout(retryTimer); if (wanted) retryTimer = setTimeout(connect, ms); }
@@ -155,7 +177,7 @@ function askToken(reason) {
 // differ.
 let pageVersion = null;
 async function agentVersion() {
-  try { return (await fetch('/v1/probe', { cache: 'no-store' })).headers.get('X-Agent-Version'); } catch (e) { return null; }
+  try { return (await fetch('/v1/probe', { cache: 'no-store', signal: AbortSignal.timeout(5000) })).headers.get('X-Agent-Version'); } catch (e) { return null; }
 }
 const pageVersionKnown = agentVersion().then((v) => { pageVersion = v; });
 
@@ -198,9 +220,8 @@ async function connect() {
   };
   pc.onconnectionstatechange = () => {
     if (me !== pc) return;
-    if (pc.connectionState === 'connected') { hide(); focusInput(); statsTimer = setInterval(stats, 1000); }
-    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') { setState('连接已断开，正在重连…', true); retry(1000); }
-    if (pc.connectionState === 'disconnected') setState('网络中断，等待恢复…', true);
+    if (pc.connectionState === 'connected') { hide(); focusInput(); clearInterval(statsTimer); statsTimer = setInterval(stats, 1000); }
+    if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) recover(me);
   };
   try {
     await pc.setLocalDescription(await pc.createOffer());
@@ -214,7 +235,7 @@ async function connect() {
     // Always asks to watch. A reconnect of a page that has control keeps it.
     const body = { sdp: pc.localDescription.sdp, holder, client_id: clientId, fps, mode: 'view' };
     if (kbps) body.bitrate_kbps = kbps;
-    const res = await api('/v1/remote/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const res = await api('/v1/remote/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(20000) });
     const reply = await res.json();
     if (me !== pc) return;
     if (!reply.ok) {
@@ -261,6 +282,7 @@ function onControl(m) {
 let control = null;      // last 'who' message; null while not connected
 let takeAtOnce = query.has('control');   // /remote/?name=NAME&auto&control
 const operating = () => !!(control && control.you);
+let hadControl = false;  // when the connection was lost
 function setControl(m) {
   const was = control, had = operating();
   control = m;
@@ -275,7 +297,8 @@ function setControl(m) {
     $('take').className = m.you ? '' : 'primary';
     $('take').title = m.you ? '交还操作权，Agent 可以继续' : '由你操作鼠标键盘，期间 Agent 暂停';
     $('people').textContent = m.viewers.length + ' 人在看'; $('people').title = m.viewers.join('、');
-    if (had && !m.you && m.controller) toast(m.controller + ' 接管了操作，你现在只能看');
+    if (hadControl && !was) { hadControl = false; if (!m.you) toast('连接中断过，操作权已经交还。要继续操作请再点“接管”'); else focusInput(); }
+    else if (had && !m.you && m.controller) toast(m.controller + ' 接管了操作，你现在只能看');
     else if (!had && m.you) { toast('你已接管，Agent 已暂停。用完请点“交还”'); focusInput(); }
     else if (was && was.controller && !m.controller && !had) toast(was.controller + ' 交还了操作');
     if (takeAtOnce) { takeAtOnce = false; take(); }
@@ -620,7 +643,7 @@ window.addEventListener('pagehide', () => { if (session) release(true); });
 
 // --- statistics, shown in the bar and reported to the agent
 async function stats() {
-  if (!pc || !session) return;
+  if (!pc || !session || pc.connectionState !== 'connected') return;
   const report = await pc.getStats(); let v = null, rtt = null, au = null;
   report.forEach((s) => {
     if (s.type === 'inbound-rtp' && s.kind === 'video') v = s;

@@ -315,13 +315,13 @@ func TestNV12(t *testing.T) {
 			}
 		}
 	}
-	// Known BT.601 limited range values.
+	// Known BT.709 limited range values.
 	for _, c := range []struct {
 		name      string
 		b, g, r   byte
 		y, cb, cr byte
-	}{{"black", 0, 0, 0, 16, 128, 128}, {"white", 255, 255, 255, 235, 128, 128}, {"red", 0, 0, 255, 82, 90, 240},
-		{"green", 0, 255, 0, 145, 54, 34}, {"blue", 255, 0, 0, 41, 240, 110}} {
+	}{{"black", 0, 0, 0, 16, 128, 128}, {"white", 255, 255, 255, 235, 128, 128}, {"red", 0, 0, 255, 63, 102, 240},
+		{"green", 0, 255, 0, 173, 42, 26}, {"blue", 255, 0, 0, 32, 240, 118}} {
 		p := newNV12(w, h)
 		fill(image.Rect(0, 0, w, h), c.b, c.g, c.r)
 		p.convert(src, stride, image.Rect(0, 0, w, h))

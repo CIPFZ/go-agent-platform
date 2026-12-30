@@ -133,6 +133,7 @@ type Manager struct {
 	// controller is the session that operates the desktop, nil if none does.
 	// It changes under mu.
 	controller atomic.Pointer[session]
+	audioErr   atomic.Pointer[string] // last logged
 
 	mu       sync.Mutex
 	sessions []*session // in the order they came

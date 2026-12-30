@@ -180,10 +180,10 @@ func (h *helper) video(conn net.Conn, br *bufio.Reader, r request) error {
 		// The pointer is drawn in: its shape cannot be read from outside
 		// this desktop.
 		"-f", "gdigrab", "-framerate", strconv.Itoa(r.FPS), "-draw_mouse", "1", "-offset_x", "0", "-offset_y", "0",
-		"-video_size", fmt.Sprintf("%dx%d", r.W&^1, r.H&^1), "-i", "desktop", "-fps_mode", "passthrough",
-		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p", "-g", strconv.Itoa(r.FPS*2),
+		"-video_size", fmt.Sprintf("%dx%d", r.W&^1, r.H&^1), "-i", "desktop", "-fps_mode", "passthrough", "-vf", remote.ToNV12,
+		"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "nv12", "-g", strconv.Itoa(r.FPS*2),
 		"-b:v", kbps, "-maxrate", kbps, "-bufsize", strconv.Itoa(r.Kbps/2)+"k",
-		"-bsf:v", "dump_extra=freq=keyframe", "-f", "rtp", "rtp://127.0.0.1:"+strconv.Itoa(r.Port)+"?pkt_size=1200")
+		"-bsf:v", remote.H264Filters, "-f", "rtp", "rtp://127.0.0.1:"+strconv.Itoa(r.Port)+"?pkt_size=1200")
 	cmd.Env = append(os.Environ(), "__COMPAT_LAYER=HighDpiAware")
 	const createNoWindow = 0x08000000
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}

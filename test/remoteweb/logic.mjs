@@ -25,7 +25,7 @@ const video = {
 };
 const tileCanvas = { style: {}, width: 0, height: 0 };
 const ctx = vm.createContext({
-  tileCanvas, resetTiles() {}, setControl() {},
+  tileCanvas, resetTiles() {}, setControl() {}, wanted: false, hadControl: false,
   $: () => fit, stage, video, window: { devicePixelRatio: 2 },
   document: { visibilityState: 'visible' }, applyCursor() {},
   session: { display: { x: -100, y: 50, w: 2560, h: 1600 } },
@@ -139,6 +139,7 @@ console.log('PASS: page syntax, 30 geometry cases, DPR-2 native size, scrolled/c
   el('take').onclick(); assert.deepEqual(out.pop(), { t: 'take', force: false });
   cctx.askForce('<b>'); assert.ok(!el('veil').html.includes('<b>'), 'names are escaped');
   el('force').onclick(); assert.deepEqual(out.pop(), { t: 'take', force: true });
+  cctx.setControl(null); cctx.hadControl = true; who('', false, 'a'); assert.match(el('toast').textContent, /操作权已经交还/); assert.equal(cctx.hadControl, false);
   who('a', true, 'a', 'b');
   assert.equal(cctx.operating(), true); assert.equal(el('take').textContent, '交还'); assert.equal(el('keys').disabled, false); assert.equal(el('people').textContent, '2 人在看');
   assert.equal(el('pointer').hidden, true, 'whoever operates has the browser\'s own pointer');
@@ -147,4 +148,21 @@ console.log('PASS: page syntax, 30 geometry cases, DPR-2 native size, scrolled/c
   assert.equal(cctx.operating(), false); assert.equal(cctx.down.size, 0); assert.equal(el('mode').textContent, 'b 在操作');
   cctx.setControl(null); assert.equal(el('take').hidden, true); assert.equal(el('pointer').hidden, true);
   console.log('PASS: control and the pointer of those who watch');
+}
+
+// A lost connection: nothing is torn down until the agent can be reached.
+{
+  const source = script.match(/^let recovering = null;[^]*?^}/m)[0].replace(/^let /gm, 'var ');
+  let calls = 0, connects = 0;
+  const me = { connectionState: 'disconnected' };
+  const rctx = vm.createContext({ pc: me, wanted: true, AbortSignal, setState() {}, setTimeout: f => setImmediate(f),
+    api: async () => { if (++calls < 4) throw new Error('unreachable'); }, connect() { connects++; rctx.pc = {}; } });
+  vm.runInContext(source, rctx);
+  await Promise.all([rctx.recover(me), rctx.recover(me)]);
+  assert.equal(calls, 4); assert.equal(connects, 1);
+  // One that comes back by itself is left alone.
+  const other = { connectionState: 'disconnected' }; rctx.pc = other; calls = 0;
+  const done = rctx.recover(other); other.connectionState = 'connected'; await done;
+  assert.equal(calls, 0); assert.equal(connects, 1);
+  console.log('PASS: reconnecting');
 }
