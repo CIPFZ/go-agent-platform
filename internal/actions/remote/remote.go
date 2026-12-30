@@ -498,7 +498,7 @@ func (m *Manager) Open(ctx context.Context, r OpenRequest) (*OpenResult, error) 
 	}
 	m.event("remote_open", details)
 	go s.watch()
-	return &OpenResult{SessionID: s.id, SDP: advertise(answer, r.Host), Display: st.display, Scale: display.Scale, FPS: p.FPS,
+	return &OpenResult{SessionID: s.id, SDP: advertise(answer, r.Host), Display: st.area(), Scale: display.Scale, FPS: p.FPS,
 		BitrateKbps: p.BitrateKbps, IdleReleaseMS: m.o.IdleRelease.Milliseconds(), Mode: mode}, nil
 }
 

@@ -243,7 +243,7 @@ func run(agent string, seconds, fps, kbps int, holder, token string, wiggle, vie
 		fmt.Printf("tiles        %d messages\n", tileMessages.Load())
 	}
 	mu.Lock()
-	for _, t := range []string{"hello", "status", "who", "cursor", "pos", "error", "bye"} {
+	for _, t := range []string{"hello", "display", "status", "who", "cursor", "pos", "error", "bye"} {
 		if v, ok := seen[t]; ok {
 			fmt.Printf("control      %s\n", v)
 		}
