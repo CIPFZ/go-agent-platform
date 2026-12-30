@@ -27,8 +27,9 @@ func TestDefaultsMatchSpec(t *testing.T) {
 		JobDir:          filepath.Join(base, "jobs"),
 		JobRetention:    24 * time.Hour,
 
-		RemoteUDPPort:     7071,
-		RemoteIdleRelease: 10 * time.Minute,
+		RemoteUDPPort:       7071,
+		RemoteIdleRelease:   10 * time.Minute,
+		RemoteNativeCapture: true,
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatalf("defaults:\n got %+v\nwant %+v", cfg, want)
