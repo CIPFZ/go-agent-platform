@@ -32,8 +32,7 @@ type bgra struct {
 }
 
 // convert updates the part of the picture under r from a BGRA image of the
-// same origin: BT.601 limited range, what ffmpeg produces by default for the
-// other pipelines.
+// same origin: BT.709 limited range, like the other pipelines (H264Filters).
 func (p *nv12) convert(src []byte, stride int, r image.Rectangle) {
 	p.convertFrom(bgra{src, stride, image.Rect(0, 0, p.w, p.h)}, r)
 }
@@ -77,13 +76,13 @@ func (p *nv12) rows(src bgra, r image.Rectangle) {
 			b1, g1, r1 := int32(a[4]), int32(a[5]), int32(a[6])
 			b2, g2, r2 := int32(b[0]), int32(b[1]), int32(b[2])
 			b3, g3, r3 := int32(b[4]), int32(b[5]), int32(b[6])
-			y0[x] = byte((66*r0 + 129*g0 + 25*b0 + 4224) >> 8)
-			y0[x+1] = byte((66*r1 + 129*g1 + 25*b1 + 4224) >> 8)
-			y1[x] = byte((66*r2 + 129*g2 + 25*b2 + 4224) >> 8)
-			y1[x+1] = byte((66*r3 + 129*g3 + 25*b3 + 4224) >> 8)
+			y0[x] = byte((47*r0 + 157*g0 + 16*b0 + 4224) >> 8)
+			y0[x+1] = byte((47*r1 + 157*g1 + 16*b1 + 4224) >> 8)
+			y1[x] = byte((47*r2 + 157*g2 + 16*b2 + 4224) >> 8)
+			y1[x+1] = byte((47*r3 + 157*g3 + 16*b3 + 4224) >> 8)
 			bs, gs, rs := b0+b1+b2+b3, g0+g1+g2+g3, r0+r1+r2+r3
-			uv[x] = byte((-38*rs - 74*gs + 112*bs + 131584) >> 10)
-			uv[x+1] = byte((112*rs - 94*gs - 18*bs + 131584) >> 10)
+			uv[x] = byte((-26*rs - 86*gs + 112*bs + 131584) >> 10)
+			uv[x+1] = byte((112*rs - 102*gs - 10*bs + 131584) >> 10)
 		}
 	}
 }

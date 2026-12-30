@@ -41,17 +41,24 @@ func main() {
 	holder := flag.String("holder", "remoteprobe", "name shown while the desktop is taken")
 	token := flag.String("token", "", "access token, for an agent started with -auth-token-file")
 	wiggle := flag.Bool("wiggle", false, "move the pointer in a small square and back, to test input")
+	view := flag.Bool("view", false, "only watch, without taking control")
+	tcp := flag.Bool("tcp", false, "connect over TCP (-remote-tcp-port) instead of UDP")
+	tiles := flag.Bool("tiles", false, "accept small changes as tiles, as Chrome does; without it they all come as video, for everyone")
 	flag.Parse()
-	if err := run(*agent, *seconds, *fps, *kbps, *holder, *token, *wiggle); err != nil {
+	if err := run(*agent, *seconds, *fps, *kbps, *holder, *token, *wiggle, *view, *tcp, *tiles); err != nil {
 		fmt.Fprintln(os.Stderr, "remoteprobe:", err)
 		os.Exit(1)
 	}
 }
 
-func run(agent string, seconds, fps, kbps int, holder, token string, wiggle bool) error {
+func run(agent string, seconds, fps, kbps int, holder, token string, wiggle, view, tcp, tiles bool) error {
 	var se webrtc.SettingEngine
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	network := webrtc.NetworkTypeUDP4
+	if tcp {
+		network = webrtc.NetworkTypeTCP4
+	}
+	se.SetNetworkTypes([]webrtc.NetworkType{network})
 	pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(se)).NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		return err
@@ -123,6 +130,15 @@ func run(agent string, seconds, fps, kbps int, holder, token string, wiggle bool
 	if err != nil {
 		return err
 	}
+	var tileMessages atomic.Int64
+	if tiles {
+		ch, err := pc.CreateDataChannel("tiles", nil)
+		if err != nil {
+			return err
+		}
+		ch.OnOpen(func() { _ = ch.SendText("on") })
+		ch.OnMessage(func(webrtc.DataChannelMessage) { tileMessages.Add(1) })
+	}
 	var mu sync.Mutex
 	seen := map[string]string{}
 	control.OnMessage(func(m webrtc.DataChannelMessage) {
@@ -150,7 +166,10 @@ func run(agent string, seconds, fps, kbps int, holder, token string, wiggle bool
 	}
 	<-gathered
 
-	req := map[string]any{"sdp": pc.LocalDescription().SDP, "holder": holder, "client_id": "remoteprobe", "fps": fps}
+	req := map[string]any{"sdp": pc.LocalDescription().SDP, "holder": holder, "client_id": "remoteprobe-" + holder, "fps": fps}
+	if view {
+		req["mode"] = "view"
+	}
 	if kbps > 0 {
 		req["bitrate_kbps"] = kbps
 	}
@@ -205,6 +224,9 @@ func run(agent string, seconds, fps, kbps int, holder, token string, wiggle bool
 	var prevFrames, prevBytes, prevAudio int64
 	for i := 1; i <= seconds; i++ {
 		time.Sleep(time.Second)
+		if control.ReadyState() == webrtc.DataChannelStateOpen {
+			_ = control.SendText(`{"t":"viewing"}`) // keeps the session from ending as idle
+		}
 		f, b, a := frames.Load(), bytesIn.Load(), audioBytes.Load()
 		fmt.Printf("  %2ds  %3d frames  %6d kbit/s  audio %3d kbit/s\n", i, f-prevFrames, (b-prevBytes)*8/1000, (a-prevAudio)*8/1000)
 		prevFrames, prevBytes, prevAudio = f, b, a
@@ -217,8 +239,11 @@ func run(agent string, seconds, fps, kbps int, holder, token string, wiggle bool
 		packets.Load(), frames.Load(), float64(frames.Load())/elapsed, keyframes.Load(), gaps.Load(), float64(bytesIn.Load())*8/1000/elapsed)
 	fmt.Printf("audio        %d packets (%.0f per second), %d sequence gaps, %.0f kbit/s\n", audioPackets.Load(), float64(audioPackets.Load())/elapsed,
 		audioGaps.Load(), float64(audioBytes.Load())*8/1000/elapsed)
+	if tiles {
+		fmt.Printf("tiles        %d messages\n", tileMessages.Load())
+	}
 	mu.Lock()
-	for _, t := range []string{"hello", "status", "cursor", "error", "bye"} {
+	for _, t := range []string{"hello", "status", "who", "cursor", "pos", "error", "bye"} {
 		if v, ok := seen[t]; ok {
 			fmt.Printf("control      %s\n", v)
 		}

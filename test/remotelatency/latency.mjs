@@ -121,7 +121,7 @@ try {
   const cdp = (method, params) => new Promise((done) => { pending.set(++id, done); ws.send(JSON.stringify({ id, method, params })); });
   await cdp('Page.enable');
   await cdp('Page.addScriptToEvaluateOnNewDocument', { source: `try { localStorage.setItem('vmagent.quality', ${JSON.stringify(quality)}); if (${JSON.stringify(args.token || '')}) localStorage.setItem('vmagent.token', ${JSON.stringify(args.token || '')}); } catch (e) {}` });
-  await cdp('Page.navigate', { url: `${agent}/remote/?name=latency-test&auto` });
+  await cdp('Page.navigate', { url: `${agent}/remote/?name=latency-test&auto&control` });
   await sleep(1500);
   const r = await cdp('Runtime.evaluate', { expression: `(${measure})(${samples})`, awaitPromise: true, returnByValue: true });
   const v = r.result?.result?.value;

@@ -65,7 +65,11 @@ func (fakeScreen) CursorImage() (*screen.CursorImage, error) {
 	return &screen.CursorImage{Image: image.NewRGBA(image.Rect(0, 0, 8, 8)), Hotspot: image.Pt(1, 2)}, nil
 }
 
-// fakeSource emits a small RTP stream at the requested frame rate.
+// spsPayload is a packet as it begins a keyframe.
+var spsPayload = []byte{0x67, 0x42, 0x00, 0x1f}
+
+// fakeSource emits a small RTP stream at the requested frame rate, with a
+// keyframe at the beginning and whenever one is asked for.
 type fakeSource struct{ runs chan Params }
 
 func (fakeSource) Available() error { return nil }
@@ -88,6 +92,16 @@ func (f fakeSource) Run(ctx context.Context, p Params, emit func(*rtp.Packet), s
 		}
 		seq++
 		ts += 3000
+		select {
+		case <-p.Keyframe:
+			emit(&rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 96, SequenceNumber: seq, Timestamp: ts, SSRC: 7}, Payload: spsPayload})
+			seq++
+		default:
+			if seq == 1 {
+				emit(&rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 96, SequenceNumber: seq, Timestamp: ts, SSRC: 7}, Payload: spsPayload})
+				seq++
+			}
+		}
 		// A single-NAL-unit packet holding a non-IDR slice header.
 		emit(&rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 96, SequenceNumber: seq, Timestamp: ts, SSRC: 7, Marker: true},
 			Payload: []byte{0x41, 0x9a, 0x00, 0x01}})
@@ -309,7 +323,7 @@ func TestSessionStreamsVideoAndAppliesInput(t *testing.T) {
 	waitFor(t, "client stats", func() bool { s := e.m.Sessions(); return len(s) == 1 && s[0].Client["fps"] == 29.5 })
 }
 
-func TestDesktopIsLeasedToOnePerson(t *testing.T) {
+func TestOnePersonHasControl(t *testing.T) {
 	e := newEnv(t, 0)
 	v := newViewer(t)
 	first := e.open(t, v, "alice", "tab-1")
@@ -383,12 +397,24 @@ func TestIdleSessionIsReleased(t *testing.T) {
 	waitFor(t, "release", func() bool { return e.m.InUse() == nil })
 }
 
+// bareSession is a session without a connection.
+func bareSession(m *Manager, holder string) *session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.st == nil {
+		m.st = newStream(m, Params{FPS: 30, BitrateKbps: 4000}, protocol.Rect{}, 1)
+	}
+	s := newSession(m, m.st, OpenRequest{Holder: holder}, Params{FPS: 30, BitrateKbps: 4000})
+	m.sessions = append(m.sessions[:len(m.sessions):len(m.sessions)], s)
+	return s
+}
+
 func TestViewingKeepsSessionWithoutInput(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newEnv(t, 10*time.Minute)
-		s := newSession(e.m, OpenRequest{Holder: "watcher"}, Params{})
+		s := bareSession(e.m, "watcher")
 		s.state = "connected"
-		e.m.cur = s
+		e.m.take(s, false)
 		go s.watch()
 		// More than the real default idle interval, without any fake keys
 		// or mouse movements. Static documents count as viewing too.
@@ -413,6 +439,9 @@ func TestViewingKeepsSessionWithoutInput(t *testing.T) {
 		if s.ctx.Err() == nil || e.m.InUse() != nil {
 			t.Fatal("background viewer was not released")
 		}
+		if got := <-e.events; got != "remote_control:" {
+			t.Fatalf("event = %q", got)
+		}
 		if got := <-e.events; got != "remote_close:idle" {
 			t.Fatalf("event = %q", got)
 		}
@@ -422,8 +451,7 @@ func TestViewingKeepsSessionWithoutInput(t *testing.T) {
 func TestViewingDoesNotPreventConnectTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		e := newEnv(t, 10*time.Minute)
-		s := newSession(e.m, OpenRequest{Holder: "watcher"}, Params{})
-		e.m.cur = s
+		s := bareSession(e.m, "watcher")
 		go s.watch()
 		for range 25 {
 			s.onControl([]byte(`{"t":"viewing"}`))
@@ -734,7 +762,7 @@ func (f *fakeSecure) Video(ctx context.Context, v SecureVideo) error {
 		}
 		seq++
 		pkt := rtp.Packet{Header: rtp.Header{Version: 2, PayloadType: 96, SequenceNumber: seq, Timestamp: uint32(seq) * 3000, SSRC: 99, Marker: true},
-			Payload: []byte{0x41, 0x9a, 0x00, 0x02}}
+			Payload: []byte{0x67, 0x9a, 0x00, 0x02}}
 		data, _ := pkt.Marshal()
 		_, _ = conn.Write(data)
 	}

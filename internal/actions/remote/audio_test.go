@@ -51,7 +51,7 @@ func TestSessionAudioAfterLockedCaptureFails(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				s := &session{ctx: ctx, audioTrack: track, m: &Manager{aud: source,
+				s := &stream{ctx: ctx, viewers: []*session{{audioTrack: track, queue: make(chan outgoing, 8)}}, m: &Manager{aud: source,
 					o: Options{Desktop: func() Desktop { return Desktop{Locked: locked.Load()} }}}}
 				done := make(chan struct{})
 				go func() { defer close(done); s.audio() }()

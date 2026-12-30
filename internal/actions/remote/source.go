@@ -35,8 +35,10 @@ type Params struct {
 	// BeforeInput is run right before every input that may change what the
 	// desktop shows; a source can hook into it. It may be nil.
 	BeforeInput *InputHook
-	// tiles shows small changes over the video; nil if the viewer cannot.
+	// tiles shows small changes over the video; nil if the viewers cannot.
 	tiles *tileSender
+	// departed: see pump.
+	departed func(before, timestamp uint32) bool
 }
 
 // InputHook calls a function that can be set and removed at any time.
@@ -308,7 +310,7 @@ func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit 
 	args := append([]string{"-hide_banner", "-loglevel", "error", "-nostdin"}, c.args(p)...)
 	// Parameter sets travel with every keyframe so a viewer can start
 	// decoding at any of them.
-	args = append(args, "-bsf:v", "dump_extra=freq=keyframe", "-f", "rtp", "rtp://127.0.0.1:"+strconv.Itoa(port)+"?pkt_size=1200")
+	args = append(args, "-bsf:v", H264Filters, "-f", "rtp", "rtp://127.0.0.1:"+strconv.Itoa(port)+"?pkt_size=1200")
 	cmd := exec.Command(s.ffmpeg, args...)
 	var feed *feeder
 	if c.grab != nil {

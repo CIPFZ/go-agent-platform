@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"image"
 	"image/png"
 	"testing"
@@ -15,13 +14,9 @@ import (
 type fakeChannel struct {
 	msgs    [][]byte
 	backlog uint64
-	err     error
 }
 
 func (c *fakeChannel) Send(b []byte) error {
-	if c.err != nil {
-		return c.err
-	}
 	c.msgs = append(c.msgs, bytes.Clone(b))
 	return nil
 }
@@ -34,12 +29,14 @@ func someTile(at image.Rectangle) tile {
 
 func TestTileMessages(t *testing.T) {
 	c := &fakeChannel{}
-	s := &tileSender{}
+	reachable := false
+	all := func() []tileChannel { return []tileChannel{c} }
+	s := &tileSender{to: func() ([]tileChannel, bool) { return all(), reachable }, all: all}
 	at := image.Rect(20, 30, 36, 46)
 	if s.send([]tile{someTile(at)}) {
-		t.Fatal("sent without a channel")
+		t.Fatal("sent although someone needs the video")
 	}
-	s.attach(c)
+	reachable = true
 	s.reset()
 	if len(c.msgs) != 0 {
 		t.Error("nothing was sent, nothing needs removing")
@@ -84,13 +81,16 @@ func TestTileMessages(t *testing.T) {
 		t.Errorf("a touched tile is not removed as a whole: %v", m)
 	}
 
-	c.backlog = maxTileBacklog + 1
-	if s.send([]tile{someTile(at)}) {
-		t.Error("sent into a full channel")
+	// With everyone waiting for a keyframe nothing has to be sent, but the
+	// numbers go on.
+	n, msgs := s.next(), len(c.msgs)
+	s.to = func() ([]tileChannel, bool) { return nil, true }
+	if !s.send([]tile{someTile(at)}) || s.next() != n+1 || len(c.msgs) != msgs {
+		t.Error("tiles without anyone to send them to")
 	}
-	c.backlog, c.err = 0, errors.New("closed")
-	if s.send([]tile{someTile(at)}) {
-		t.Error("a failed send counts as sent")
+	s.eraseFor(c, 5, 77)
+	if m := c.msgs[len(c.msgs)-1]; m[0] != tileErase || binary.BigEndian.Uint32(m[1:]) != 5 || binary.BigEndian.Uint16(m[14:]) != 0xffff {
+		t.Errorf("erase for one viewer: %v", m)
 	}
 	var none *tileSender
 	none.reset()
@@ -124,8 +124,8 @@ func (g *typingGrabber) Take(bool) change {
 func TestPumpSendsSmallChangesAsTiles(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &fakeChannel{}
-		s := &tileSender{}
-		s.attach(c)
+		all := func() []tileChannel { return []tileChannel{c} }
+		s := &tileSender{to: func() ([]tileChannel, bool) { return all(), true }, all: all}
 		p := newPump(Params{FPS: 30, tiles: s})
 		start := time.Now()
 		g := &typingGrabber{scriptedGrabber: scriptedGrabber{stillPicture: stillPicture{newNV12(64, 64)}, period: 125 * time.Millisecond, next: start, stop: start.Add(10 * time.Second)},

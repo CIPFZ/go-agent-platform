@@ -25,7 +25,7 @@ const video = {
 };
 const tileCanvas = { style: {}, width: 0, height: 0 };
 const ctx = vm.createContext({
-  tileCanvas, resetTiles() {},
+  tileCanvas, resetTiles() {}, setControl() {}, wanted: false, hadControl: false,
   $: () => fit, stage, video, window: { devicePixelRatio: 2 },
   document: { visibilityState: 'visible' }, applyCursor() {},
   session: { display: { x: -100, y: 50, w: 2560, h: 1600 } },
@@ -116,4 +116,53 @@ console.log('PASS: page syntax, 30 geometry cases, DPR-2 native size, scrolled/c
   tctx.time = 2000; tctx.eraseTiles(); assert.equal(px.has('50,50'), false, 'not kept for ever without frames');
   tile(6, 50, 50, 9); erase(7, 0, 1, 0, 0, 65535 - 65535 % 10, 100); await settle(); assert.equal(px.size, 0, 'removed at once'); assert.equal(tctx.tileCanvas.hidden, true, 'an empty canvas is hidden');
   console.log('PASS: tiles over the video');
+}
+
+// Control: who may operate, and the remote pointer for those who watch.
+{
+  const source = script.match(/^\/\/ --- control: anyone may watch[^]*?^\/\/ --- geometry/m)[0] + '\n' + script.match(/^let pointerEmbedded[^]*?^}/m)[0];
+  const els = {}, el = id => els[id] ||= { id, hidden: true, disabled: false, style: {}, dataset: {}, className: '', textContent: '', title: '', classList: { add() {}, remove() {}, contains: () => false } };
+  const out = [];
+  const cctx = vm.createContext({ $: el, query: new URLSearchParams(''), down: new Set(['KeyA']), chControl: { readyState: 'open', send: t => out.push(JSON.parse(t)) },
+    applyCursor() { cctx.placePointer(); }, focusInput() {}, releaseAll() { out.push('rel'); }, hide() { el('veil').hidden = true; }, show(h) { el('veil').hidden = false; el('veil').html = h; }, esc: s => s.replace(/</g, '&lt;'),
+    setTimeout() {}, clearTimeout() {}, document: { body: { classList: { contains: () => false } } },
+    cursorMsg: { w: 32, h: 32, hx: 4, hy: 2, png: 'x' }, session: { display: { x: 100, y: 0, w: 2000, h: 1000 } },
+    video: { videoWidth: 2000, style: { width: '1600px', marginLeft: '10px', marginTop: '20px' } } });
+  vm.runInContext(source.replace(/^(let|const) /gm, 'var '), cctx);
+  const who = (controller, you, ...viewers) => cctx.setControl({ controller, you, viewers });
+  assert.equal(cctx.operating(), false);
+  who('', false, 'a');
+  assert.equal(el('take').textContent, '接管'); assert.equal(el('people').hidden, true); assert.equal(el('keys').disabled, true);
+  cctx.pointerPos = { x: 1100, y: 500 }; cctx.placePointer();
+  assert.equal(el('pointer').hidden, false, 'watchers see the remote pointer');
+  near(parseFloat(el('pointer').style.left), 10 + 1000 * 0.8 - 4 * 0.8); near(parseFloat(el('pointer').style.top), 20 + 400 - 2 * 0.8);
+  el('take').onclick(); assert.deepEqual(out.pop(), { t: 'take', force: false });
+  cctx.askForce('<b>'); assert.ok(!el('veil').html.includes('<b>'), 'names are escaped');
+  el('force').onclick(); assert.deepEqual(out.pop(), { t: 'take', force: true });
+  cctx.setControl(null); cctx.hadControl = true; who('', false, 'a'); assert.match(el('toast').textContent, /操作权已经交还/); assert.equal(cctx.hadControl, false);
+  who('a', true, 'a', 'b');
+  assert.equal(cctx.operating(), true); assert.equal(el('take').textContent, '交还'); assert.equal(el('keys').disabled, false); assert.equal(el('people').textContent, '2 人在看');
+  assert.equal(el('pointer').hidden, true, 'whoever operates has the browser\'s own pointer');
+  el('take').onclick(); assert.deepEqual(out.splice(-2), ['rel', { t: 'yield' }], 'keys are let go of first');
+  who('b', false, 'a', 'b');
+  assert.equal(cctx.operating(), false); assert.equal(cctx.down.size, 0); assert.equal(el('mode').textContent, 'b 在操作');
+  cctx.setControl(null); assert.equal(el('take').hidden, true); assert.equal(el('pointer').hidden, true);
+  console.log('PASS: control and the pointer of those who watch');
+}
+
+// A lost connection: nothing is torn down until the agent can be reached.
+{
+  const source = script.match(/^let recovering = null;[^]*?^}/m)[0].replace(/^let /gm, 'var ');
+  let calls = 0, connects = 0;
+  const me = { connectionState: 'disconnected' };
+  const rctx = vm.createContext({ pc: me, wanted: true, AbortSignal, setState() {}, setTimeout: f => setImmediate(f),
+    api: async () => { if (++calls < 4) throw new Error('unreachable'); }, connect() { connects++; rctx.pc = {}; } });
+  vm.runInContext(source, rctx);
+  await Promise.all([rctx.recover(me), rctx.recover(me)]);
+  assert.equal(calls, 4); assert.equal(connects, 1);
+  // One that comes back by itself is left alone.
+  const other = { connectionState: 'disconnected' }; rctx.pc = other; calls = 0;
+  const done = rctx.recover(other); other.connectionState = 'connected'; await done;
+  assert.equal(calls, 0); assert.equal(connects, 1);
+  console.log('PASS: reconnecting');
 }

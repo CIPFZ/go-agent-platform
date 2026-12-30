@@ -93,6 +93,11 @@ type pump struct {
 	// obsolete.
 	mu     sync.Mutex
 	clears []tileClear
+	// departed is told of every frame that leaves the encoder: the number of
+	// the first tile it does not contain, and its timestamp. It reports
+	// whether someone needs another frame at once.
+	departed func(before, timestamp uint32) bool
+	refresh  chan struct{}
 	// acks is signalled for every frame that left the encoder.
 	acks chan struct{}
 	// quiet counts the frames in a row that carried next to nothing.
@@ -107,7 +112,7 @@ type pump struct {
 }
 
 func newPump(p Params) *pump {
-	return &pump{fps: p.FPS, keyframe: p.Keyframe, interactive: p.Interactive, tiles: p.tiles, acks: make(chan struct{}, 64)}
+	return &pump{fps: p.FPS, keyframe: p.Keyframe, interactive: p.Interactive, tiles: p.tiles, departed: p.departed, refresh: make(chan struct{}, 1), acks: make(chan struct{}, 64)}
 }
 
 // interval is the shortest time between two frames at the moment.
@@ -134,6 +139,12 @@ func (p *pump) ack(timestamp uint32, size int) {
 	}
 	p.mu.Unlock()
 	p.tiles.clear(c, timestamp)
+	if p.departed != nil && p.departed(c.before, timestamp) {
+		select {
+		case p.refresh <- struct{}{}:
+		default:
+		}
+	}
 	select {
 	case p.acks <- struct{}{}:
 	default:
@@ -159,7 +170,8 @@ func (p *pump) run(ctx context.Context, g grabber, w io.Writer) error {
 		keyed   time.Time   // when the last keyframe was
 		inside  []time.Time // when each frame inside the encoder was written
 		have    bool        // the picture holds the desktop
-		wantKey bool        // the viewer asked for a keyframe
+		wantKey bool        // a viewer asked for a keyframe
+		again   bool        // a viewer needs the picture once more
 		since   time.Time   // when the picture last changed
 		tick    int64
 		head    [ivfFrameHeader]byte
@@ -179,6 +191,8 @@ func (p *pump) run(ctx context.Context, g grabber, w io.Writer) error {
 				acked()
 			case <-p.keyframe:
 				wantKey = true
+			case <-p.refresh:
+				again = true
 			default:
 				more = false
 			}
@@ -217,7 +231,7 @@ func (p *pump) run(ctx context.Context, g grabber, w io.Writer) error {
 			repeatAt = wrote.Add(refineEvery)
 		}
 		key := wantKey && now.Sub(keyed) >= keyframeGap
-		pending := have && (key || !now.Before(repeatAt))
+		pending := have && (key || again || !now.Before(repeatAt))
 		var wait time.Duration
 		if !pending {
 			wait = grabWait
@@ -247,7 +261,9 @@ func (p *pump) run(ctx context.Context, g grabber, w io.Writer) error {
 		if !changed && !pending {
 			continue
 		}
-		lost = tileClear{}
+		// Whatever tiles there are, this frame has their content.
+		obsolete.add(tileClear{before: p.tiles.next()})
+		lost, again = tileClear{}, false
 		now = time.Now()
 
 		if changed || key {

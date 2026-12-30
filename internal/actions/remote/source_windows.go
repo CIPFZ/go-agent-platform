@@ -33,11 +33,6 @@ func keyframes(idr string) []string {
 // not tried.
 func gop(p Params) string { return strconv.Itoa(p.FPS * 2) }
 
-// toNV12 converts downloaded BGRA frames for the encoder. Measured against a
-// plain format=nv12 at a nominal 60: the same frame rate for 1.25 instead of
-// 1.8 cores.
-const toNV12 = "scale=flags=fast_bilinear:threads=4,format=nv12"
-
 // ddaGraph captures the primary output with Desktop Duplication as the
 // source of a filter graph, followed by filters. The pointer is left out:
 // the page draws it locally. Frames keep their capture times (passthrough)
@@ -76,7 +71,7 @@ func qsv(p Params) []string {
 }
 
 func x264(p Params) []string {
-	return join([]string{"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"}, keyframes("-forced-idr"),
+	return join([]string{"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "nv12"}, keyframes("-forced-idr"),
 		[]string{"-b:v", kbps(p), "-maxrate", kbps(p), "-bufsize", strconv.Itoa(p.BitrateKbps/2) + "k"})
 }
 
@@ -104,22 +99,22 @@ func highDPI(env []string) []string { return append(env, "__COMPAT_LAYER=HighDpi
 func platformCandidates() []candidate {
 	return []candidate{
 		{name: "dda+h264_qsv", capture: "dda", encoder: "h264_qsv", live: true, needs: []string{"ddagrab", "h264_qsv"},
-			args: func(p Params) []string { return join(ddaGraph(p, "hwdownload,format=bgra,"+toNV12), qsv(p)) }},
+			args: func(p Params) []string { return join(ddaGraph(p, "hwdownload,format=bgra,"+ToNV12), qsv(p)) }},
 		{name: "dda+h264_nvenc", capture: "dda", encoder: "h264_nvenc", live: true, needs: []string{"ddagrab", "h264_nvenc"},
 			args: func(p Params) []string {
-				return join(ddaGraph(p, "hwdownload,format=bgra,"+toNV12), []string{"-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull",
+				return join(ddaGraph(p, "hwdownload,format=bgra,"+ToNV12), []string{"-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull",
 					"-zerolatency", "1", "-bf", "0", "-g", gop(p), "-rc", "vbr", "-b:v", kbps(p), "-maxrate", strconv.Itoa(p.BitrateKbps*2) + "k"})
 			}},
 		{name: "dda+h264_amf", capture: "dda", encoder: "h264_amf", live: true, needs: []string{"ddagrab", "h264_amf"},
 			args: func(p Params) []string {
-				return join(ddaGraph(p, "hwdownload,format=bgra,"+toNV12), []string{"-c:v", "h264_amf", "-usage", "ultralowlatency",
+				return join(ddaGraph(p, "hwdownload,format=bgra,"+ToNV12), []string{"-c:v", "h264_amf", "-usage", "ultralowlatency",
 					"-g", gop(p), "-rc", "vbr_peak", "-b:v", kbps(p), "-maxrate", strconv.Itoa(p.BitrateKbps*2) + "k"})
 			}},
 		{name: "dda+libx264", capture: "dda", encoder: "libx264", live: true, needs: []string{"ddagrab", "libx264"},
-			args: func(p Params) []string { return join(ddaGraph(p, "hwdownload,format=bgra"), x264(p)) }},
+			args: func(p Params) []string { return join(ddaGraph(p, "hwdownload,format=bgra,"+ToNV12), x264(p)) }},
 		{name: "gdi+h264_qsv", capture: "gdi", encoder: "h264_qsv", needs: []string{"gdigrab", "h264_qsv"}, env: highDPI,
-			args: func(p Params) []string { return join(gdi(p), []string{"-vf", toNV12}, qsv(p)) }},
+			args: func(p Params) []string { return join(gdi(p), []string{"-vf", ToNV12}, qsv(p)) }},
 		{name: "gdi+libx264", capture: "gdi", encoder: "libx264", needs: []string{"gdigrab", "libx264"}, env: highDPI,
-			args: func(p Params) []string { return join(gdi(p), x264(p)) }},
+			args: func(p Params) []string { return join(gdi(p), []string{"-vf", ToNV12}, x264(p)) }},
 	}
 }

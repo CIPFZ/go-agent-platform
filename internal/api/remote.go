@@ -60,7 +60,7 @@ func (a *API) remoteEnabled() error {
 	return a.remote.Available()
 }
 
-// remoteInUse refuses the input API while a person holds the desktop: two
+// remoteInUse refuses the input API while a person has control: two
 // sources moving the same pointer and keyboard would break each other.
 func (a *API) remoteInUse() error {
 	if a.remote == nil {
@@ -84,6 +84,9 @@ func (a *API) remoteOpen(c *server.Call) (any, error) {
 		return nil, err
 	}
 	c.Param("holder", req.Holder)
+	if req.Mode != "" && req.Mode != remote.ModeControl && req.Mode != remote.ModeView {
+		return nil, protocol.Errorf(protocol.CodeInvalidRequest, "mode must be %s or %s", remote.ModeControl, remote.ModeView)
+	}
 	ctx := c.Context(timeoutRemote)
 	if err := a.remoteEnabled(); err != nil {
 		return nil, err
@@ -92,7 +95,7 @@ func (a *API) remoteOpen(c *server.Call) (any, error) {
 	if err := a.requireDisplay(); err != nil && !(a.session().Locked && a.remote.SecureAvailable()) {
 		return nil, err
 	}
-	res, err := a.remote.Open(ctx, remote.OpenRequest{SDP: req.SDP, Holder: req.Holder, ClientID: req.ClientID, FPS: req.FPS,
+	res, err := a.remote.Open(ctx, remote.OpenRequest{SDP: req.SDP, Holder: req.Holder, ClientID: req.ClientID, View: req.Mode == remote.ModeView, FPS: req.FPS,
 		BitrateKbps: req.BitrateKbps, Display: req.Display, RemoteAddr: c.Request.RemoteAddr, Host: server.HostName(c.Request.Host)})
 	if err != nil {
 		return nil, a.displayError(err)
