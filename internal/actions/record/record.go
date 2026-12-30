@@ -203,6 +203,14 @@ func (r *Recorder) Start(ctx context.Context, o Options) (*Session, error) {
 	return &c, nil
 }
 
+// Recordings are BT.709 limited range and say so. ffmpeg converts to BT.601
+// by default, without a note, and players take HD video for BT.709: pure
+// green came out as 0,216,0.
+const (
+	toYUV      = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+	colourTags = "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1:video_full_range_flag=0"
+)
+
 func (r *Recorder) launch(ctx context.Context, o Options) (*Session, *active, error) {
 	input, err := r.grabArgs(o.FPS, o.Rect)
 	if err != nil {
@@ -210,7 +218,7 @@ func (r *Recorder) launch(ctx context.Context, o Options) (*Session, *active, er
 	}
 	id := newID()
 	args := append([]string{"-hide_banner", "-loglevel", "error"}, input...)
-	args = append(args, "-c:v", "libx264", "-preset", o.Preset, "-crf", strconv.Itoa(o.CRF), "-pix_fmt", "yuv420p",
+	args = append(args, "-vf", toYUV, "-c:v", "libx264", "-preset", o.Preset, "-crf", strconv.Itoa(o.CRF), "-bsf:v", colourTags,
 		"-movflags", "+frag_keyframe+empty_moov", "-y", r.videoPath(id))
 	cmd := exec.Command(r.ffmpeg, args...)
 	cmd.Env = ffmpegEnv(os.Environ())

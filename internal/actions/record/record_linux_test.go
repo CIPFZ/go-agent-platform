@@ -237,3 +237,41 @@ func TestRealFFmpegProducesPlayableMP4(t *testing.T) {
 		t.Logf("duration %s s, %d bytes", strings.TrimSpace(string(out)), done.Size)
 	}
 }
+
+// A player that goes by what the file says has to show the desktop's colours.
+func TestRecordingKeepsColours(t *testing.T) {
+	path := os.Getenv("FFMPEG")
+	if path == "" {
+		path, _ = exec.LookPath("ffmpeg")
+	}
+	if out, _ := exec.Command(path, "-hide_banner", "-encoders").Output(); !strings.Contains(string(out), "libx264") {
+		t.Skip("needs an ffmpeg with libx264; set FFMPEG")
+	}
+	r, err := Open(t.TempDir(), path, 1<<30, time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.grabArgs = func(int, protocol.Rect) ([]string, error) {
+		return []string{"-re", "-f", "lavfi", "-i", "color=0x00FF00:size=1280x720:rate=10,format=bgra"}, nil
+	}
+	s, err := r.Start(context.Background(), opts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second)
+	if _, err := r.Stop(s.ID); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(r.dir, s.ID+".mp4")
+	info, _ := exec.Command(path, "-hide_banner", "-i", file).CombinedOutput()
+	if !strings.Contains(string(info), "yuv420p(tv, bt709") {
+		t.Errorf("the file does not name its colours: %s", info)
+	}
+	pix, err := exec.Command(path, "-v", "error", "-i", file, "-frames:v", "1", "-vf", "scale=in_color_matrix=bt709:in_range=tv:out_range=pc,format=rgb24", "-f", "rawvideo", "-").Output()
+	if err != nil || len(pix) < 3 {
+		t.Fatalf("decode: %d bytes, %v", len(pix), err)
+	}
+	if pix[0] > 6 || pix[1] < 249 || pix[2] > 6 {
+		t.Errorf("pure green is shown as %v", pix[:3])
+	}
+}
