@@ -476,7 +476,7 @@ VM 是隔离单元。`vm-agent` 以桌面用户身份运行，权限等同该用
 | 进程 | `exec` 与 ffmpeg 进 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），`launch` 用 `DETACHED_PROCESS` 加 `CREATE_NEW_PROCESS_GROUP` 且不加入 Job | `exec` 与 ffmpeg 用 `Setpgid` 进程组，`launch` 用 `Setsid` | 复用现有 `process_*.go` 的 Job 与进程组代码 |
 | 文件 | 标准库；`SHGetKnownFolderPath` 取特殊目录；`GetFileAttributes` 取 hidden/readonly | 标准库；`xdg-user-dirs` 配置文件解析 | 复用原子写 |
 | 剪贴板 | `OpenClipboard`、`GetClipboardData`，读取优先注册格式 `PNG` 再回退 CF_DIB；写入图像时同时放置 `PNG` 注册格式与 CF_DIB，保证 alpha 与兼容性 | xgb 实现 X selection 的 owner 与 request，支持 `UTF8_STRING` 与 `image/png`。限制：X selection 内容由 owner 进程持续提供，`vm-agent` 重启后其写入的剪贴板内容即丢失；需要持久化时镜像应预装剪贴板管理器 | 纯 Go |
-| 录屏 | `ffmpeg -f gdigrab -framerate N -i desktop -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p` | `ffmpeg -f x11grab -framerate N -i $DISPLAY ...` | 子进程进 Job |
+| 录屏 | `ffmpeg -f gdigrab -framerate N -i desktop -c:v libx264 -preset ultrafast -crf 28`，颜色按 BT.709 转为 yuv420p 并在码流里注明 | `ffmpeg -f x11grab -framerate N -i $DISPLAY ...` | 子进程进 Job |
 | 无障碍 | 原生 UI Automation（`IUIAutomation` COM，syscall 调用 vtable），vm-agent 自身作为限时 helper 子进程输出 JSON；托管 `System.Windows.Automation` 在缺少 Win32 代理的机器上会把标准控件退化为 pane，故不采用 | AT-SPI 通过 D-Bus，限时子进程 | 阶段 3 |
 | 去重 | 内存 LRU 加在途集合，key 为 `方法 + 路径 + request_id` | 同 | |
 | 审计 | 复用 `internal/audit` | 同 | `internal/credentials`、`internal/tlsreload` 保留但当前不接入 |
