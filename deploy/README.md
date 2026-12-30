@@ -67,7 +67,9 @@ arguments and open `http://HOST:7070/remote/` in Chrome or Edge. It needs
 ffmpeg and inbound UDP port 7071 (`-remote-udp-port`); the firewall rule must
 allow UDP for the vm-agent.exe of the release in use. Where UDP does not get
 through, add `-remote-tcp-port PORT` and allow that TCP port as well.
-`-remote-native-capture` (experimental) lowers delay, bandwidth and CPU use.
+vm-agent captures the desktop itself and falls back to ffmpeg where it cannot;
+`-remote-native-capture=false` always leaves it to ffmpeg, which also uses a
+hardware encoder if there is one.
 See `docs/remote-desktop-design.md`.
 
 With no active display (a closed laptop lid) the remote desktop captures at

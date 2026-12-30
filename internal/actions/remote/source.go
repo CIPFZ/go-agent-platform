@@ -101,10 +101,20 @@ type candidate struct {
 const (
 	firstPacketTimeout = 6 * time.Second
 	stallTimeout       = 3 * time.Second
-	candidateRetry     = time.Minute
+	candidateRetry     = time.Minute // doubles with every failure in a row, up to maxCandidateRetry
+	maxCandidateRetry  = time.Hour
 	displayCheckPeriod = 2 * time.Second
 	maxSourceFailures  = 5
+	// steadyRun is how long a pipeline has to run for its earlier failures
+	// not to count any more.
+	steadyRun = 30 * time.Second
 )
+
+// setback keeps a candidate that failed from being used for a while.
+type setback struct {
+	until time.Time
+	wait  time.Duration
+}
 
 // ffmpegSource runs ffmpeg with the first working candidate and forwards the
 // RTP packets it sends to a loopback socket.
@@ -119,7 +129,7 @@ type ffmpegSource struct {
 	mu      sync.Mutex
 	probed  bool
 	support map[string]bool
-	bad     map[string]time.Time
+	bad     map[string]setback
 }
 
 // NewSource is the source a Manager uses by default; it is exported for the
@@ -127,7 +137,7 @@ type ffmpegSource struct {
 func NewSource(ffmpeg string, native bool) Source { return newFFmpegSource(ffmpeg, native) }
 
 func newFFmpegSource(ffmpeg string, native bool) *ffmpegSource {
-	s := &ffmpegSource{ffmpeg: ffmpeg, candidates: platformCandidates(), displayActive: platformDisplayActive, bad: map[string]time.Time{}}
+	s := &ffmpegSource{ffmpeg: ffmpeg, candidates: platformCandidates(), displayActive: platformDisplayActive, bad: map[string]setback{}}
 	if native && len(s.candidates) > 0 {
 		s.candidates = append(nativeCandidates(), s.candidates...)
 		s.displayOn = keepDisplayOn
@@ -177,7 +187,7 @@ func (s *ffmpegSource) probe(ctx context.Context) {
 func (s *ffmpegSource) usable(c candidate, now time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if until, ok := s.bad[c.name]; ok && now.Before(until) {
+	if b, ok := s.bad[c.name]; ok && now.Before(b.until) {
 		return false
 	}
 	if s.support != nil {
@@ -207,7 +217,14 @@ func (s *ffmpegSource) pick(active bool) *candidate {
 
 func (s *ffmpegSource) markBad(c *candidate) {
 	s.mu.Lock()
-	s.bad[c.name] = time.Now().Add(candidateRetry)
+	wait := min(max(2*s.bad[c.name].wait, candidateRetry), maxCandidateRetry)
+	s.bad[c.name] = setback{time.Now().Add(wait), wait}
+	s.mu.Unlock()
+}
+
+func (s *ffmpegSource) markGood(c *candidate) {
+	s.mu.Lock()
+	delete(s.bad, c.name)
 	s.mu.Unlock()
 }
 
@@ -229,7 +246,7 @@ const (
 	outcomeStopped  outcome = iota // ctx is done
 	outcomeNoStart                 // no packet ever arrived
 	outcomeFailed                  // ran, then exited or stalled
-	outcomeSwitched                // the display state changed
+	outcomeSwitched                // another candidate suits the display better now
 )
 
 func (s *ffmpegSource) Run(ctx context.Context, p Params, emit func(*rtp.Packet), status func(Status)) error {
@@ -242,8 +259,13 @@ func (s *ffmpegSource) Run(ctx context.Context, p Params, emit func(*rtp.Packet)
 	}
 	failures := 0
 	var lastErr error
+	wasActive := true
 	for ctx.Err() == nil {
 		active := s.displayActive()
+		if active && !wasActive {
+			s.retryNative()
+		}
+		wasActive = active
 		c := s.pick(active)
 		if c == nil {
 			if lastErr == nil {
@@ -251,13 +273,17 @@ func (s *ffmpegSource) Run(ctx context.Context, p Params, emit func(*rtp.Packet)
 			}
 			return protocol.Errorf(protocol.CodeIOFailed, "no working capture pipeline: %v", lastErr)
 		}
-		out, err := s.runOne(ctx, c, p, emit, status)
+		started := time.Now()
+		out, err := s.runOne(ctx, c, active, p, emit, status)
+		if out != outcomeNoStart && time.Since(started) > steadyRun {
+			failures = 0
+			s.markGood(c)
+		}
 		switch out {
 		case outcomeStopped:
 			return nil
 		case outcomeSwitched:
 			failures = 0
-			s.retryNative()
 		case outcomeNoStart:
 			log.Printf("vm-agent: remote: %s did not start: %v", c.name, err)
 			lastErr = fmt.Errorf("%s: %w", c.name, err)
@@ -265,7 +291,10 @@ func (s *ffmpegSource) Run(ctx context.Context, p Params, emit func(*rtp.Packet)
 		case outcomeFailed:
 			log.Printf("vm-agent: remote: %s stopped: %v", c.name, err)
 			lastErr = fmt.Errorf("%s: %w", c.name, err)
-			if failures++; failures >= maxSourceFailures {
+			if failures++; failures >= maxSourceFailures && c.grab != nil {
+				failures = 0
+				s.markBad(c) // ffmpeg may be able to capture
+			} else if failures >= maxSourceFailures {
 				return protocol.Errorf(protocol.CodeIOFailed, "the capture pipeline keeps failing: %v", lastErr)
 			}
 			select {
@@ -297,7 +326,7 @@ func listenRTP() (rtpConn, rtcpConn *net.UDPConn, err error) {
 	return nil, nil, errors.New("no free loopback port pair for RTP")
 }
 
-func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit func(*rtp.Packet), status func(Status)) (outcome, error) {
+func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, active bool, p Params, emit func(*rtp.Packet), status func(Status)) (outcome, error) {
 	conn, rtcpConn, err := listenRTP()
 	if err != nil {
 		return outcomeNoStart, err
@@ -357,7 +386,9 @@ func (s *ffmpegSource) runOne(ctx context.Context, c *candidate, p Params, emit 
 			case <-watchCtx.Done():
 				return
 			case <-t.C:
-				if s.displayActive() != c.live {
+				// A display that came back deserves another try with the
+				// candidates that failed without it.
+				if now := s.displayActive(); now && !active || s.pick(now) != c {
 					if differ++; differ >= 2 {
 						mismatch.Store(true)
 					}

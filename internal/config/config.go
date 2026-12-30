@@ -48,7 +48,8 @@ type Config struct {
 	RemoteUDPPort     int
 	RemoteTCPPort     int
 	RemoteIdleRelease time.Duration
-	// RemoteNativeCapture is experimental.
+	// RemoteNativeCapture has this process capture the desktop; ffmpeg does
+	// it where that fails, or always if this is off.
 	RemoteNativeCapture bool
 
 	// The secure desktop service and its helper (internal/securedesk).
@@ -99,7 +100,7 @@ func Parse(args []string, output io.Writer) (*Config, error) {
 	fs.IntVar(&cfg.RemoteUDPPort, "remote-udp-port", 7071, "UDP port carrying the remote desktop's video and input")
 	fs.IntVar(&cfg.RemoteTCPPort, "remote-tcp-port", 0, "TCP port carrying the same for viewers that UDP does not reach, 0 for none")
 	fs.DurationVar(&cfg.RemoteIdleRelease, "remote-idle-release", 10*time.Minute, "release the remote desktop after this long without input or foreground viewing, 0 never")
-	fs.BoolVar(&cfg.RemoteNativeCapture, "remote-native-capture", false, "experimental: capture the remote desktop in this process and use ffmpeg only to encode")
+	fs.BoolVar(&cfg.RemoteNativeCapture, "remote-native-capture", true, "capture the remote desktop in this process and use ffmpeg only to encode; =false has ffmpeg capture as well")
 	fs.BoolVar(&cfg.DesktopService, "desktop-service", false, "run as the Windows service that gives the remote desktop the lock screen")
 	fs.BoolVar(&cfg.DesktopHelper, "desktop-helper", false, "run as the secure desktop helper (started by -desktop-service)")
 	if err := fs.Parse(args); err != nil {
