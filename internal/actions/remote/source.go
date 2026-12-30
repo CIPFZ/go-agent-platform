@@ -35,8 +35,10 @@ type Params struct {
 	// BeforeInput is run right before every input that may change what the
 	// desktop shows; a source can hook into it. It may be nil.
 	BeforeInput *InputHook
-	// tiles shows small changes over the video; nil if the viewer cannot.
+	// tiles shows small changes over the video; nil if the viewers cannot.
 	tiles *tileSender
+	// departed: see pump.
+	departed func(before, timestamp uint32) bool
 }
 
 // InputHook calls a function that can be set and removed at any time.

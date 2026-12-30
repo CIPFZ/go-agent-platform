@@ -51,13 +51,16 @@ func (c *tileClear) add(d tileClear) {
 	c.rects = append(c.rects[:len(c.rects):len(c.rects)], d.rects...)
 }
 
-// tileSender sends tiles to a viewer. A nil one, or one without channel,
-// sends nothing.
+// tileSender sends tiles to the viewers. A nil one sends nothing.
 type tileSender struct {
+	// to lists who tiles are sent to; ok is false if some viewer needs the
+	// video. all also has those who miss them at the moment.
+	to  func() (chs []tileChannel, ok bool)
+	all func() []tileChannel
+
 	mu  sync.Mutex
-	dc  tileChannel
 	seq uint32 // of the next tile
-	// shown is where the viewer has tiles, each with the last tile's number.
+	// shown is where viewers have tiles, each with the last tile's number.
 	// Moving content makes large changes many times a second, mostly where
 	// no tile is: those need no message.
 	shown []shownTile
@@ -94,12 +97,6 @@ func (t *tileSender) hide(c tileClear) (gone []image.Rectangle) {
 	return gone
 }
 
-func (t *tileSender) attach(dc tileChannel) {
-	t.mu.Lock()
-	t.dc = dc
-	t.mu.Unlock()
-}
-
 // next is the number of the next tile.
 func (t *tileSender) next() uint32 {
 	if t == nil {
@@ -134,13 +131,17 @@ func (t *tileSender) send(tiles []tile) bool {
 	if t == nil || len(tiles) == 0 {
 		return false
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.dc == nil || t.dc.BufferedAmount() > maxTileBacklog {
+	chs, ok := t.to()
+	if !ok {
 		return false
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	msgs, size := make([][]byte, 0, len(tiles)), 0
 	for i, x := range tiles {
+		if len(chs) == 0 {
+			break // everyone waits for a keyframe, which will have it
+		}
 		var b bytes.Buffer
 		b.WriteByte(tileDraw)
 		b.Write(putRect(binary.BigEndian.AppendUint32(nil, t.seq+uint32(i)), x.at))
@@ -152,23 +153,27 @@ func (t *tileSender) send(tiles []tile) bool {
 		}
 		msgs = append(msgs, b.Bytes())
 	}
-	for i, m := range msgs {
-		if t.dc.Send(m) != nil {
-			t.dc = nil // closed; what was sent so far is cleared by the video
-			return false
+	for _, m := range msgs {
+		for _, ch := range chs {
+			_ = ch.Send(m) // fails only if the viewer is going
 		}
-		t.show(t.seq, tiles[i].at)
+	}
+	for _, x := range tiles {
+		t.show(t.seq, x.at)
 		t.seq++
 	}
 	return true
 }
 
-// clear tells the viewer which tiles the frame with this timestamp replaces.
+// clear tells the viewers which tiles the frame with this timestamp
+// replaces.
 func (t *tileSender) clear(c tileClear, timestamp uint32) {
 	if len(c.rects) > 0 {
 		t.erase(c, timestamp, false)
 	}
 }
+
+var everywhere = []image.Rectangle{image.Rect(0, 0, 0xffff, 0xffff)}
 
 // reset removes all tiles at once.
 func (t *tileSender) reset() {
@@ -180,23 +185,34 @@ func (t *tileSender) erase(c tileClear, timestamp uint32, now bool) {
 		return
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.dc == nil {
-		return
-	}
 	gone := t.hide(c)
+	t.mu.Unlock()
 	if len(gone) == 0 {
 		return
 	}
-	b := binary.BigEndian.AppendUint32([]byte{tileErase}, c.before)
+	msg := eraseMessage(c.before, timestamp, now, gone)
+	for _, ch := range t.all() {
+		_ = ch.Send(msg)
+	}
+}
+
+// eraseFor removes the tiles one viewer has, with a frame that has them all.
+func (t *tileSender) eraseFor(ch tileChannel, before, timestamp uint32) {
+	if ch != nil && before > 0 {
+		_ = ch.Send(eraseMessage(before, timestamp, false, everywhere))
+	}
+}
+
+func eraseMessage(before, timestamp uint32, now bool, rects []image.Rectangle) []byte {
+	b := binary.BigEndian.AppendUint32([]byte{tileErase}, before)
 	b = append(binary.BigEndian.AppendUint32(b, timestamp), 0)
 	if now {
 		b[len(b)-1] = 1
 	}
-	for _, r := range gone {
+	for _, r := range rects {
 		b = putRect(b, r)
 	}
-	_ = t.dc.Send(b)
+	return b
 }
 
 // tileBudget keeps tiles to what they are good for. Single small changes cost

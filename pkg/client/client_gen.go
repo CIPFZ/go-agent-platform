@@ -653,6 +653,8 @@ type RemoteOpenRequest struct {
 	Sdp string `json:"sdp"`
 	// Name of the person
 	Holder string `json:"holder"`
+	// control (the default) takes control at once and fails if someone else has it; view only watches and never conflicts over control. One of: control, view.
+	Mode *string `json:"mode,omitempty"`
 	// Identifies the page so that its reconnect replaces its own session.
 	ClientID *string `json:"client_id,omitempty"`
 	// Default 30.
@@ -666,6 +668,8 @@ type RemoteOpenRequest struct {
 // RemoteOpenResult is the RemoteOpenResult schema.
 type RemoteOpenResult struct {
 	SessionID string `json:"session_id"`
+	// control if the session has control; a reconnecting page keeps it even when it asks for view. One of: control, view.
+	Mode string `json:"mode"`
 	// The WebRTC answer.
 	Sdp         string  `json:"sdp"`
 	Display     Rect    `json:"display"`
@@ -680,6 +684,8 @@ type RemoteOpenResult struct {
 type RemoteSession struct {
 	SessionID string `json:"session_id"`
 	Holder    string `json:"holder"`
+	// control for the one who operates the desktop. One of: control, view.
+	Mode string `json:"mode"`
 	// Address the session was opened from.
 	Remote string `json:"remote"`
 	// One of: connecting, connected.
@@ -688,7 +694,7 @@ type RemoteSession struct {
 	LastInputAt *time.Time `json:"last_input_at"`
 	Fps         int        `json:"fps"`
 	BitrateKbps int        `json:"bitrate_kbps"`
-	// dda (Desktop Duplication) or gdi; empty until video starts. gdi is used while no display is active, such as a closed laptop lid, and is limited to about 16 frames a second.
+	// native (Desktop Duplication by vm-agent), dda (the same by ffmpeg) or gdi; empty until video starts. gdi is used while no display is active, such as a closed laptop lid, and is limited to about 16 frames a second.
 	Capture string `json:"capture"`
 	Encoder string `json:"encoder"`
 	// True while the desktop's sound is being sent.
@@ -1422,21 +1428,27 @@ func (c *Client) RemotePage(ctx context.Context, opts ...Option) (*StreamRespons
 	return c.doStream(ctx, "GET", "/remote/", nil, nil, opts)
 }
 
-// RemoteOpen calls POST /v1/remote/sessions: Take the desktop for a browser session.
+// RemoteOpen calls POST /v1/remote/sessions: Watch or operate the desktop in a browser.
 //
 // Answers a browser's WebRTC offer, which must offer to receive H.264
 // video, may offer to receive audio (the desktop's sound as Opus) and
 // may open the data channels input (reliable), pointer (unreliable,
 // pointer moves) and control. The control channel carries the pointer
 // shape, clipboard text copied on the desktop and whether the desktop
-// is locked. The session is the lease on
-// the desktop: one person at a time. While it is held, another caller
-// gets conflict with details.reason=remote_in_use, holder and since, and
-// so does every input/* request. A request carrying the client_id of
-// the current session replaces that session (a page reconnecting).
-// The session ends when the page releases it, the connection is lost
-// for 30 seconds, no input arrives for -remote-idle-release, or it is
-// deleted. Keys and buttons still held are then released.
+// is locked. Up to 10 people can watch, and they share
+// one capture. One at a time has control: with mode control, the
+// default, the session takes it at once, and with mode view it only
+// watches until the page asks for control. While someone has control,
+// another request for it gets conflict with
+// details.reason=remote_in_use, holder and since, and so does every
+// input/* request; watching hinders nobody. A request carrying the
+// client_id of an existing session replaces that session, including
+// its control (a page reconnecting). The frame rate and bitrate are
+// those of whoever has control, or else of the one who came first.
+// A session ends when the page releases it, the connection is lost for
+// 30 seconds, there is neither input nor foreground viewing for
+// -remote-idle-release, or it is deleted. Keys and buttons still held
+// are then released.
 func (c *Client) RemoteOpen(ctx context.Context, body *RemoteOpenRequest, opts ...Option) (*RemoteOpenResult, error) {
 	var out RemoteOpenResult
 	if err := c.do(ctx, "POST", "/v1/remote/sessions", nil, body, &out, opts); err != nil {
@@ -1445,7 +1457,7 @@ func (c *Client) RemoteOpen(ctx context.Context, body *RemoteOpenRequest, opts .
 	return &out, nil
 }
 
-// RemoteList calls GET /v1/remote/sessions: The current remote session, if any.
+// RemoteList calls GET /v1/remote/sessions: Everyone who watches or operates the desktop.
 func (c *Client) RemoteList(ctx context.Context, opts ...Option) (*RemoteListResult, error) {
 	var out RemoteListResult
 	if err := c.do(ctx, "GET", "/v1/remote/sessions", nil, nil, &out, opts); err != nil {
@@ -1454,7 +1466,7 @@ func (c *Client) RemoteList(ctx context.Context, opts ...Option) (*RemoteListRes
 	return &out, nil
 }
 
-// RemoteClose calls DELETE /v1/remote/sessions/{session_id}: End a remote session and release the desktop.
+// RemoteClose calls DELETE /v1/remote/sessions/{session_id}: End a remote session, and with it any control it has.
 func (c *Client) RemoteClose(ctx context.Context, sessionID string, opts ...Option) error {
 	return c.do(ctx, "DELETE", strings.ReplaceAll("/v1/remote/sessions/{session_id}", "{session_id}", url.PathEscape(sessionID)), nil, nil, nil, opts)
 }

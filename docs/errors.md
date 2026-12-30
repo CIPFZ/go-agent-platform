@@ -63,7 +63,7 @@
 | `token_unavailable` | `unauthorized` | 同上 | 服务端读不到口令文件；此时拒绝所有请求，而不是放行 |
 | `foreign_origin` | `invalid_request` | 全部 | 请求带有 `Origin` 头且它不是 `vm-agent` 自己的地址：浏览器替别的网站发来的请求。脚本与客户端不带 `Origin`，不受影响 |
 | `unknown_host` | `invalid_request` | 全部 | 请求的 `Host` 既不是 IP 地址、`localhost`、本机主机名，也不在 `-allowed-hosts` 里：防止别的网站把自己的域名指向本机来冒充同源 |
-| `remote_in_use` | `conflict` | `remote/sessions`、`input/*` | 有人正在通过网页远程桌面使用这台机器；`details.holder` 是使用者，`details.since` 是开始时间。使用权释放后重试 |
+| `remote_in_use` | `conflict` | `remote/sessions`、`input/*` | 有人正在通过网页远程桌面操作这台机器（只是观看不算）；`details.holder` 是操作者，`details.since` 是接管时间。对方交还后重试 |
 
 ## details 其他字段
 

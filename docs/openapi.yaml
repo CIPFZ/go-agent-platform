@@ -1125,21 +1125,27 @@ paths:
     post:
       operationId: remoteOpen
       tags: [remote]
-      summary: Take the desktop for a browser session
+      summary: Watch or operate the desktop in a browser
       description: |
         Answers a browser's WebRTC offer, which must offer to receive H.264
         video, may offer to receive audio (the desktop's sound as Opus) and
         may open the data channels input (reliable), pointer (unreliable,
         pointer moves) and control. The control channel carries the pointer
         shape, clipboard text copied on the desktop and whether the desktop
-        is locked. The session is the lease on
-        the desktop: one person at a time. While it is held, another caller
-        gets conflict with details.reason=remote_in_use, holder and since, and
-        so does every input/* request. A request carrying the client_id of
-        the current session replaces that session (a page reconnecting).
-        The session ends when the page releases it, the connection is lost
-        for 30 seconds, no input arrives for -remote-idle-release, or it is
-        deleted. Keys and buttons still held are then released.
+        is locked. Up to 10 people can watch, and they share
+        one capture. One at a time has control: with mode control, the
+        default, the session takes it at once, and with mode view it only
+        watches until the page asks for control. While someone has control,
+        another request for it gets conflict with
+        details.reason=remote_in_use, holder and since, and so does every
+        input/* request; watching hinders nobody. A request carrying the
+        client_id of an existing session replaces that session, including
+        its control (a page reconnecting). The frame rate and bitrate are
+        those of whoever has control, or else of the one who came first.
+        A session ends when the page releases it, the connection is lost for
+        30 seconds, there is neither input nor foreground viewing for
+        -remote-idle-release, or it is deleted. Keys and buttons still held
+        are then released.
       parameters: [{$ref: '#/components/parameters/RequestID'}, {$ref: '#/components/parameters/TimeoutMS'}]
       requestBody:
         required: true
@@ -1160,11 +1166,11 @@ paths:
     get:
       operationId: remoteList
       tags: [remote]
-      summary: The current remote session, if any
+      summary: Everyone who watches or operates the desktop
       parameters: [{$ref: '#/components/parameters/RequestID'}, {$ref: '#/components/parameters/TimeoutMS'}]
       responses:
         '200':
-          description: Sessions; at most one.
+          description: Sessions in the order they were opened.
           content:
             application/json:
               schema:
@@ -1178,7 +1184,7 @@ paths:
     delete:
       operationId: remoteClose
       tags: [remote]
-      summary: End a remote session and release the desktop
+      summary: End a remote session, and with it any control it has
       parameters:
         - {$ref: '#/components/parameters/RequestID'}
         - {$ref: '#/components/parameters/TimeoutMS'}
@@ -1893,16 +1899,18 @@ components:
       required: [sdp, holder]
       properties:
         sdp: {type: string, description: The browser's WebRTC offer with its ICE candidates gathered.}
-        holder: {type: string, description: Name of the person, shown to others while the desktop is taken; 1 to 64 bytes.}
+        holder: {type: string, description: Name of the person, shown to everyone else watching; 1 to 64 bytes.}
+        mode: {type: string, enum: [control, view], description: control (the default) takes control at once and fails if someone else has it; view only watches and never conflicts over control.}
         client_id: {type: string, description: Identifies the page so that its reconnect replaces its own session.}
         fps: {type: integer, minimum: 5, maximum: 60, description: Default 30.}
         bitrate_kbps: {type: integer, minimum: 500, maximum: 50000, description: Default scales with the display, 8000 at 2560x1600.}
         display: {type: integer, description: Only 0, the primary display.}
     RemoteOpenResult:
       type: object
-      required: [session_id, sdp, display, scale, fps, bitrate_kbps, idle_release_ms]
+      required: [session_id, mode, sdp, display, scale, fps, bitrate_kbps, idle_release_ms]
       properties:
         session_id: {type: string}
+        mode: {type: string, enum: [control, view], description: control if the session has control; a reconnecting page keeps it even when it asks for view.}
         sdp: {type: string, description: The WebRTC answer.}
         display: {$ref: '#/components/schemas/Rect'}
         scale: {type: number}
@@ -1911,17 +1919,18 @@ components:
         idle_release_ms: {type: integer, format: int64, description: The session ends after this long without input; 0 never.}
     RemoteSession:
       type: object
-      required: [session_id, holder, remote, state, started_at, last_input_at, fps, bitrate_kbps, capture, encoder, audio, packets_sent, frames_sent, key_events, mouse_events]
+      required: [session_id, holder, mode, remote, state, started_at, last_input_at, fps, bitrate_kbps, capture, encoder, audio, packets_sent, frames_sent, key_events, mouse_events]
       properties:
         session_id: {type: string}
         holder: {type: string}
+        mode: {type: string, enum: [control, view], description: control for the one who operates the desktop.}
         remote: {type: string, description: Address the session was opened from.}
         state: {type: string, enum: [connecting, connected]}
         started_at: {type: string, format: date-time}
         last_input_at: {type: string, format: date-time, nullable: true}
         fps: {type: integer}
         bitrate_kbps: {type: integer}
-        capture: {type: string, description: "dda (Desktop Duplication) or gdi; empty until video starts. gdi is used while no display is active, such as a closed laptop lid, and is limited to about 16 frames a second."}
+        capture: {type: string, description: "native (Desktop Duplication by vm-agent), dda (the same by ffmpeg) or gdi; empty until video starts. gdi is used while no display is active, such as a closed laptop lid, and is limited to about 16 frames a second."}
         encoder: {type: string}
         audio: {type: boolean, description: True while the desktop's sound is being sent.}
         packets_sent: {type: integer, format: int64}

@@ -23,6 +23,18 @@
   /* Small changes, drawn over the video at once; takes no events. */
   #tiles { position: absolute; pointer-events: none; }
   #tiles[hidden] { display: none; }
+  /* The remote pointer, for those who only watch; whoever operates has it as the browser's own. */
+  #pointer { position: absolute; pointer-events: none; z-index: 2; transition: left 40ms linear, top 40ms linear; }
+  #pointer[hidden] { display: none; }
+  #mode { white-space: nowrap; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--line); color: var(--dim); }
+  #mode.you { color: #fff; background: #b3541e; border-color: #b3541e; }
+  #mode.other { color: var(--warn); border-color: var(--warn); }
+  #take.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  #take.nudge { animation: nudge .3s 2; }
+  @keyframes nudge { 50% { transform: scale(1.12); } }
+  #people { white-space: nowrap; color: var(--dim); }
+  #toast { position: fixed; left: 50%; bottom: 32px; transform: translateX(-50%); max-width: 90vw; padding: 8px 16px; border-radius: 6px; background: #232830; border: 1px solid var(--line); z-index: 8; }
+  #toast[hidden] { display: none; }
   /* Holds the keyboard focus so a local input method can compose; its text is sent as typed text. */
   #ime { position: fixed; left: 8px; bottom: 8px; width: 2px; height: 20px; padding: 0; border: 0; outline: none; resize: none; opacity: 0; font-size: 16px; pointer-events: none; overflow: hidden; }
   #veil { position: fixed; inset: 36px 0 0 0; display: flex; align-items: center; justify-content: center; background: rgba(11, 13, 16, .86); z-index: 5; text-align: center; padding: 24px; }
@@ -38,6 +50,9 @@
 <div id="edge"></div>
 <div id="bar">
   <span id="host"></span>
+  <span id="mode" hidden></span>
+  <button id="take" hidden></button>
+  <span id="people" hidden></span>
   <span id="state">未连接</span>
   <select id="keys" title="发送组合键">
     <option value="">发送按键…</option>
@@ -66,9 +81,10 @@
     <option value="pixel">1:1 像素</option>
   </select>
   <button id="full" title="全屏。未被浏览器捕获的组合键，可用“发送按键”菜单发送。">全屏</button>
-  <button id="release" title="结束使用，让别人可以使用这台机器">释放</button>
+  <button id="release" title="离开，不再观看">断开</button>
 </div>
-<div id="stage"><video id="video" autoplay playsinline muted></video><canvas id="tiles" width="0" height="0"></canvas><audio id="audio" autoplay></audio><textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="键盘输入"></textarea></div>
+<div id="stage"><video id="video" autoplay playsinline muted></video><canvas id="tiles" width="0" height="0"></canvas><img id="pointer" alt="" hidden><audio id="audio" autoplay></audio><textarea id="ime" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" aria-label="键盘输入"></textarea></div>
+<div id="toast" role="status" hidden></div>
 <div id="veil"><div id="card"></div></div>
 <script>
 'use strict';
@@ -98,8 +114,8 @@ function setState(text, warn) { stateEl.textContent = text; stateEl.classList.to
 function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
 function askName() {
-  show('<h1>远程桌面 ' + esc(location.host) + '</h1><p>同一时间只有一个人可以使用这台机器。请填写你的名字，其他人会看到是谁在使用。</p>' +
-    '<input id="name" maxlength="32" placeholder="你的名字" value="' + esc(holder) + '"><button id="go">开始使用</button>');
+  show('<h1>远程桌面 ' + esc(location.host) + '</h1><p>可以多人同时观看。需要操作时点“接管”，期间 Agent 会暂停。请填写你的名字，其他人会看到是谁在看、谁在操作。</p>' +
+    '<input id="name" maxlength="32" placeholder="你的名字" value="' + esc(holder) + '"><button id="go">开始观看</button>');
   const name = $('name'); name.focus();
   const go = () => { const v = name.value.trim(); if (!v) return; holder = v; store(localStorage, 'vmagent.holder', v); wanted = true; connect(); };
   $('go').onclick = go; name.onkeydown = (e) => { if (e.key === 'Enter') go(); };
@@ -110,7 +126,7 @@ function teardown() {
   clearInterval(viewingTimer); viewingTimer = 0;
   if (pc) { pc.onconnectionstatechange = null; try { pc.close(); } catch (e) {} }
   pc = chInput = chPointer = chControl = chTiles = null; session = null; down.clear(); lastStats = null;
-  resetTiles();
+  resetTiles(); setControl(null);
 }
 
 function retry(ms) { clearTimeout(retryTimer); if (wanted) retryTimer = setTimeout(connect, ms); }
@@ -195,7 +211,8 @@ async function connect() {
     });
     if (me !== pc) return;
     const [fps, kbps] = $('quality').value.split(',').map(Number);
-    const body = { sdp: pc.localDescription.sdp, holder, client_id: clientId, fps };
+    // Always asks to watch. A reconnect of a page that has control keeps it.
+    const body = { sdp: pc.localDescription.sdp, holder, client_id: clientId, fps, mode: 'view' };
     if (kbps) body.bitrate_kbps = kbps;
     const res = await api('/v1/remote/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     const reply = await res.json();
@@ -203,12 +220,6 @@ async function connect() {
     if (!reply.ok) {
       const err = reply.error || {}, d = err.details || {};
       if (err.code === 'unauthorized') { teardown(); askToken(d.reason); return; }
-      if (d.reason === 'remote_in_use') {
-        const since = d.since ? new Date(d.since).toLocaleTimeString() : '';
-        show('<h1>正在被使用</h1><p><b>' + esc(d.holder) + '</b> 从 ' + esc(since) + ' 起正在使用这台机器。对方释放后会自动连接。</p><button id="stop">不等了</button>');
-        $('stop').onclick = () => { wanted = false; teardown(); askName(); };
-        setState('等待 ' + d.holder + ' 释放…', true); retry(3000); return;
-      }
       show('<h1>无法连接</h1><p>' + esc(err.message || res.status) + '</p><button id="again">重试</button>');
       $('again').onclick = connect; setState('无法连接', true);
       if (err.retryable) retry(5000);
@@ -224,6 +235,9 @@ async function connect() {
 
 function onControl(m) {
   if (m.t === 'status') { status = m; }
+  else if (m.t === 'who') { setControl(m); }
+  else if (m.t === 'refused') { askForce(m.holder); }
+  else if (m.t === 'pos') { pointerPos = m; placePointer(); }
   else if (m.t === 'cursor') { cursorMsg = m; applyCursor(); }
   else if (m.t === 'pointer') { pointerEmbedded = !!m.embedded; applyCursor(); }
   else if (m.t === 'error') { setState('视频不可用：' + m.message, true); }
@@ -234,13 +248,55 @@ function onControl(m) {
     else hide();
   }
   else if (m.t === 'bye') {
-    const why = { idle: '长时间没有操作，且未在前台观看，使用权已自动释放。', released: '使用权已释放。', agent_shutdown: '远端服务正在重启。', video_failed: '远端无法采集画面。' }[m.reason];
+    const why = { idle: '长时间没有在前台观看，已自动断开。', released: '连接已被结束。', agent_shutdown: '远端服务正在重启。', video_failed: '远端无法采集画面。' }[m.reason];
     if (m.reason === 'replaced') return;
     if (m.reason === 'agent_shutdown' || m.reason === 'connection_lost') { setState('远端服务重启中，正在重连…', true); retry(3000); return; }
     wanted = false; teardown();
     show('<h1>已结束</h1><p>' + esc(why || m.reason) + '</p><button id="again">重新连接</button>');
     $('again').onclick = () => { wanted = true; connect(); }; setState('未连接');
   }
+}
+
+// --- control: anyone may watch, one person at a time operates the desktop
+let control = null;      // last 'who' message; null while not connected
+let takeAtOnce = query.has('control');   // /remote/?name=NAME&auto&control
+const operating = () => !!(control && control.you);
+function setControl(m) {
+  const was = control, had = operating();
+  control = m;
+  $('mode').hidden = $('take').hidden = !m;
+  $('people').hidden = !m || m.viewers.length < 2;
+  $('keys').disabled = !operating();
+  if (had && !operating()) { down.clear(); $('clip').hidden = true; }
+  if (m) {
+    $('mode').className = m.you ? 'you' : m.controller ? 'other' : '';
+    $('mode').textContent = m.you ? '你在操作 · Agent 已暂停' : m.controller ? m.controller + ' 在操作' : '只看 · Agent 可操作';
+    $('take').textContent = m.you ? '交还' : '接管';
+    $('take').className = m.you ? '' : 'primary';
+    $('take').title = m.you ? '交还操作权，Agent 可以继续' : '由你操作鼠标键盘，期间 Agent 暂停';
+    $('people').textContent = m.viewers.length + ' 人在看'; $('people').title = m.viewers.join('、');
+    if (had && !m.you && m.controller) toast(m.controller + ' 接管了操作，你现在只能看');
+    else if (!had && m.you) { toast('你已接管，Agent 已暂停。用完请点“交还”'); focusInput(); }
+    else if (was && was.controller && !m.controller && !had) toast(was.controller + ' 交还了操作');
+    if (takeAtOnce) { takeAtOnce = false; take(); }
+  }
+  applyCursor();
+}
+function sendControl(m) { if (chControl && chControl.readyState === 'open') chControl.send(JSON.stringify(m)); }
+function take(force) { sendControl({ t: 'take', force: !!force }); }
+$('take').onclick = () => { if (operating()) { releaseAll(); sendControl({ t: 'yield' }); } else take(); };
+function askForce(name) {
+  show('<h1>' + esc(name) + ' 正在操作</h1><p>接管后，' + esc(name) + ' 会变为只能观看，按住的键会松开。最好先打个招呼。</p><button id="force">仍然接管</button> <button id="keep">继续看</button>');
+  $('force').onclick = () => { hide(); take(true); }; $('keep').onclick = hide;
+}
+let toastTimer = 0;
+function toast(text) { $('toast').textContent = text; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { $('toast').hidden = true; }, 3500); }
+// Someone tries to operate what they only watch: point at the button.
+function nudge() {
+  if (!control) return;
+  $('take').classList.remove('nudge'); void $('take').offsetWidth; $('take').classList.add('nudge');
+  if (document.body.classList.contains('hidebar')) { $('bar').classList.add('show'); setTimeout(() => $('bar').classList.remove('show'), 2500); }
+  toast('现在只能看。点“接管”后可以操作');
 }
 
 // --- geometry: where the picture is on the page, and remote pixels per CSS pixel
@@ -353,15 +409,28 @@ function watchFrames(me) {
 // --- the remote pointer shape, drawn by this browser so it moves without video delay
 // With a virtual monitor (a closed lid) Windows draws the pointer into the
 // picture itself; a second one drawn here would trail beside it.
-let pointerEmbedded = false;
+let pointerEmbedded = false, pointerPos = null;
+function placePointer() {
+  const el = $('pointer'), m = cursorMsg, d = session && session.display;
+  el.hidden = !control || operating() || pointerEmbedded || !m || m.hidden || !pointerPos || !d || !video.videoWidth;
+  if (el.hidden) return;
+  // Not smaller than half its size, or it is lost in a small picture.
+  const k = parseFloat(video.style.width) / d.w, size = Math.max(k, 0.5);
+  el.style.width = m.w * size + 'px';
+  el.style.left = parseFloat(video.style.marginLeft) + (pointerPos.x - d.x) * k - m.hx * size + 'px';
+  el.style.top = parseFloat(video.style.marginTop) + (pointerPos.y - d.y) * k - m.hy * size + 'px';
+}
 function applyCursor() {
+  if (cursorMsg && cursorMsg.png && $('pointer').dataset.png !== cursorMsg.png) { $('pointer').dataset.png = cursorMsg.png; $('pointer').src = 'data:image/png;base64,' + cursorMsg.png; }
+  placePointer();
+  if (!operating()) { video.style.cursor = ''; return; }
   if (pointerEmbedded) { video.style.cursor = 'none'; return; }
   const m = cursorMsg;
   if (!m) return;
   if (m.hidden) { video.style.cursor = 'none'; return; }
   const img = new Image();
   img.onload = () => {
-    if (m !== cursorMsg || pointerEmbedded) return;
+    if (m !== cursorMsg || pointerEmbedded || !operating()) return;
     const k = picture().k * ((session && video.videoWidth) ? video.videoWidth / session.display.w : 1);
     const dpr = window.devicePixelRatio || 1;
     // Browsers ignore cursors larger than 128 CSS pixels.
@@ -398,23 +467,26 @@ function flushMove() {
   moveTo = null;
 }
 video.addEventListener('pointermove', (e) => {
+  if (!operating()) return;
   const p = remotePoint(e); if (!p) return;
   moveTo = p;
   if (!moveQueued) { moveQueued = true; requestAnimationFrame(flushMove); }
 });
 video.addEventListener('pointerdown', (e) => {
+  if (!operating()) { nudge(); return; }
   const p = remotePoint(e); if (!p || e.button > 2) return;
   e.preventDefault(); ime.style.left = e.clientX + 'px'; ime.style.top = e.clientY + 'px'; ime.style.bottom = 'auto'; focusInput(); video.setPointerCapture(e.pointerId);
   moveTo = null; sendInput({ t: 'md', b: e.button, x: p.x, y: p.y });
 });
 video.addEventListener('pointerup', (e) => {
+  if (!operating()) return;
   const p = remotePoint(e); if (!p || e.button > 2) return;
   e.preventDefault(); moveTo = null; sendInput({ t: 'mu', b: e.button, x: p.x, y: p.y });
 });
 video.addEventListener('contextmenu', (e) => e.preventDefault());
 video.addEventListener('dragstart', (e) => e.preventDefault());
 video.addEventListener('wheel', (e) => {
-  if (!session) return;
+  if (!operating()) return;   // scrolls the page, if the picture is larger
   e.preventDefault();
   const unit = e.deltaMode === 1 ? 100 / 3 : e.deltaMode === 2 ? 400 : 1;   // lines, pages, pixels
   sendInput({ t: 'mw', dx: e.deltaX * unit, dy: e.deltaY * unit });
@@ -428,16 +500,16 @@ const isModifier = (code) => /^(Control|Shift|Alt|Meta)(Left|Right)$/.test(code)
 const isPaste = (e) => e.code === 'KeyV' && !e.altKey && (isMac ? macMap && e.metaKey : e.ctrlKey);
 function keyDown(code) { down.add(code); sendInput({ t: 'kd', c: code }); }
 function keyUp(code) { down.delete(code); sendInput({ t: 'ku', c: code }); }
-function releaseAll() { if (down.size || session) sendInput({ t: 'rel' }); down.clear(); }
+function releaseAll() { if (operating()) sendInput({ t: 'rel' }); down.clear(); }
 stage.addEventListener('keydown', (e) => {
-  if (!session) return;
+  if (!operating()) return;
   if (e.isComposing || e.keyCode === 229) return;   // the local input method is composing with this key
   if (isPaste(e)) return;                            // becomes a paste event, handled below
   if (!e.code) return;
   e.preventDefault(); e.stopPropagation(); keyDown(mapCode(e.code));
 });
 stage.addEventListener('keyup', (e) => {
-  if (!session || !e.code) return;
+  if (!operating() || !e.code) return;
   e.preventDefault(); e.stopPropagation();
   const code = mapCode(e.code);
   if (down.has(code)) keyUp(code);
@@ -448,14 +520,14 @@ stage.addEventListener('keyup', (e) => {
 window.addEventListener('blur', releaseAll);
 document.addEventListener('visibilitychange', () => { if (document.hidden) releaseAll(); });
 // Closing the tab by habit (Cmd+W, Ctrl+W) cannot be intercepted; ask first.
-window.addEventListener('beforeunload', (e) => { if (session) { e.preventDefault(); e.returnValue = ''; } });
+window.addEventListener('beforeunload', (e) => { if (operating()) { e.preventDefault(); e.returnValue = ''; } });
 
 // --- text from a local input method: whatever it commits is typed on the remote side
 let composing = false;
 function flushIme() {
   if (composing) return;
   const text = ime.value; ime.value = '';
-  if (text && session) sendInput({ t: 'tx', s: text });
+  if (text && operating()) sendInput({ t: 'tx', s: text });
 }
 ime.addEventListener('compositionstart', () => { composing = true; });
 ime.addEventListener('compositionend', () => { composing = false; setTimeout(flushIme, 0); });
@@ -465,7 +537,7 @@ ime.addEventListener('input', () => { if (!composing) setTimeout(flushIme, 0); }
 let lastClip = null, pendingClip = null;
 // Local to remote: pasting here puts the text on the remote clipboard, then pastes there.
 document.addEventListener('paste', async (e) => {
-  if (!session) return;
+  if (!operating()) return;
   e.preventDefault();
   const text = (e.clipboardData && e.clipboardData.getData('text/plain')) || '';
   if (text) {
@@ -543,7 +615,7 @@ function release(keepalive) {
   if (id) api('/v1/remote/sessions/' + id, { method: 'DELETE', keepalive: !!keepalive }).catch(() => {});
   teardown();
 }
-$('release').onclick = () => { release(); setState('未连接'); show('<h1>已释放</h1><p>这台机器现在可以被其他人使用。</p><button id="again">重新连接</button>'); $('again').onclick = () => { wanted = true; connect(); }; };
+$('release').onclick = () => { release(); setState('未连接'); show('<h1>已断开</h1><p>你已离开，不再观看这台机器。</p><button id="again">重新连接</button>'); $('again').onclick = () => { wanted = true; connect(); }; };
 window.addEventListener('pagehide', () => { if (session) release(true); });
 
 // --- statistics, shown in the bar and reported to the agent

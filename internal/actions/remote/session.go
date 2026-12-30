@@ -5,10 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"hash/fnv"
 	"image/png"
-	"net"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -18,7 +16,6 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"github.com/CIPFZ/go-agent-platform/internal/actions/input"
-	"github.com/CIPFZ/go-agent-platform/internal/protocol"
 )
 
 // Wire limits of the data channels.
@@ -48,37 +45,39 @@ type message struct {
 	S  string  `json:"s,omitempty"`
 }
 
+// session is one person's connection: what they are sent, and what they do
+// while they have control.
 type session struct {
 	m        *Manager
+	st       *stream
 	id       string
 	holder   string
 	clientID string
 	remote   string
 	started  time.Time
-	params   Params
-	keyframe chan struct{}
+	taken    atomic.Int64 // when it took control, Unix nanoseconds
+	fps      int
+	kbps     int
+
 	// playoutDelayID is the negotiated id of the extension, 0 for none.
 	playoutDelayID uint8
-	// vsize and scale are what a virtual monitor is given.
-	vsize protocol.Rect
-	scale float64
-
-	pc    *webrtc.PeerConnection
-	track *webrtc.TrackLocalStaticRTP
+	pc             *webrtc.PeerConnection
+	track          *webrtc.TrackLocalStaticRTP
+	audioTrack     *webrtc.TrackLocalStaticRTP
 
 	ctx    context.Context
 	cancel context.CancelFunc
 	events chan message
 	done   chan struct{}
+	queue  chan outgoing
 
 	mu         sync.Mutex
 	state      string
 	lastInput  time.Time
 	lastViewed time.Time
-	status     Status
 	client     map[string]any
 	control    *webrtc.DataChannel
-	videoOn    bool
+	tileDC     tileChannel
 	closeOnce  sync.Once
 
 	// Owned by the input worker.
@@ -87,39 +86,90 @@ type session struct {
 	wheelX  float64
 	wheelY  float64
 
-	// One continuous RTP stream per track across pipeline restarts; each is
-	// owned by its source goroutine.
-	videoSplice, audioSplice splicer
-	audioTrack               *webrtc.TrackLocalStaticRTP
-	audioOn                  atomic.Bool
+	// live is set while the viewer gets every video packet; it becomes so
+	// with a keyframe. joined is set by that keyframe until it has left.
+	live, joined atomic.Bool
+	// skipped is set when the viewer fell behind, until it asked for a
+	// keyframe.
+	skipped atomic.Bool
+	// The viewer's own numbering, without gaps for what it was not sent;
+	// owned by the source goroutines.
+	videoSeq, audioSeq uint16
 
 	packets, frames, keyEvents, mouseEvents atomic.Uint64
 	// operated is when the last input arrived, in Unix nanoseconds.
 	operated atomic.Int64
 }
 
-func newSession(m *Manager, r OpenRequest, p Params) *session {
+// mark is reached when as many connections as it needs have got to it.
+type mark struct {
+	left    atomic.Int32
+	reached chan struct{}
+}
+
+func newMark(needs int) *mark {
+	m := &mark{reached: make(chan struct{})}
+	m.left.Store(int32(needs))
+	return m
+}
+
+func (m *mark) hit() {
+	if m.left.Add(-1) == 0 {
+		close(m.reached)
+	}
+}
+
+// outgoing is a packet on its way to a viewer, or a mark that is hit when
+// everything before it has been sent.
+type outgoing struct {
+	track *webrtc.TrackLocalStaticRTP
+	pkt   *rtp.Packet
+	mark  *mark
+}
+
+const (
+	// queuePackets is how far a viewer may fall behind: about 600 KB, more
+	// than a keyframe takes.
+	queuePackets = 512
+	// skipKeyframes is how often viewers who missed frames cause a
+	// keyframe, together: each costs everyone bandwidth.
+	skipKeyframes = 5 * time.Second
+)
+
+func newSession(m *Manager, st *stream, r OpenRequest, p Params) *session {
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &session{m: m, id: newID(), holder: r.Holder, clientID: r.ClientID, remote: r.RemoteAddr, started: m.o.Now(),
-		params: p, ctx: ctx, cancel: cancel, events: make(chan message, eventBacklog), done: make(chan struct{}),
-		state: "connecting", keys: map[string]input.Key{}, buttons: map[input.Button]bool{}}
+	s := &session{m: m, st: st, id: newID(), holder: r.Holder, clientID: r.ClientID, remote: r.RemoteAddr, started: m.o.Now(),
+		fps: p.FPS, kbps: p.BitrateKbps, ctx: ctx, cancel: cancel, events: make(chan message, eventBacklog), done: make(chan struct{}),
+		queue: make(chan outgoing, queuePackets), state: "connecting", keys: map[string]input.Key{}, buttons: map[input.Button]bool{}}
 	s.lastInput = s.started
-	s.keyframe = make(chan struct{}, 1)
-	s.params.Keyframe = s.keyframe
-	s.params.Interactive = s.interactive
-	s.params.BeforeInput = &InputHook{}
-	s.params.tiles = &tileSender{}
 	go s.inputWorker()
+	go s.sender()
 	return s
 }
 
+// controls reports whether the person has control of the desktop.
+func (s *session) controls() bool { return s.m.controller.Load() == s }
+
+// Modes of a session.
+const (
+	ModeControl = "control"
+	ModeView    = "view"
+)
+
 func (s *session) info() Info {
+	st := s.st
+	st.mu.Lock()
+	fps, kbps, status := st.fps, st.kbps, st.status
+	st.mu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	i := Info{SessionID: s.id, Holder: s.holder, Remote: s.remote, State: s.state, StartedAt: s.started.UTC(),
-		FPS: s.params.FPS, BitrateKbps: s.params.BitrateKbps, Capture: s.status.Capture, Encoder: s.status.Encoder,
+	i := Info{SessionID: s.id, Holder: s.holder, Mode: ModeView, Remote: s.remote, State: s.state, StartedAt: s.started.UTC(),
+		FPS: fps, BitrateKbps: kbps, Capture: status.Capture, Encoder: status.Encoder,
 		PacketsSent: s.packets.Load(), FramesSent: s.frames.Load(), KeyEvents: s.keyEvents.Load(), MouseEvents: s.mouseEvents.Load(),
-		Client: s.client, Audio: s.audioOn.Load()}
+		Client: s.client, Audio: s.audioTrack != nil && st.audioOn.Load()}
+	if s.controls() {
+		i.Mode = ModeControl
+	}
 	if s.keyEvents.Load()+s.mouseEvents.Load() > 0 {
 		t := s.lastInput.UTC()
 		i.LastInputAt = &t
@@ -131,17 +181,13 @@ func (s *session) onConnectionState(state webrtc.PeerConnectionState) {
 	switch state {
 	case webrtc.PeerConnectionStateConnected:
 		s.mu.Lock()
+		first := s.state == "connecting"
 		s.state = "connected"
-		start := !s.videoOn
-		s.videoOn = true
 		s.mu.Unlock()
-		if start {
-			// The encoder starts once the path is up, so its first keyframe
+		if first {
+			// The picture starts once the path is up, so its first keyframe
 			// is not sent into a connection that is still being made.
-			go s.video()
-			if s.audioTrack != nil {
-				go s.audio()
-			}
+			s.st.join(s)
 		}
 	case webrtc.PeerConnectionStateFailed:
 		s.close("connection_lost")
@@ -150,221 +196,120 @@ func (s *session) onConnectionState(state webrtc.PeerConnectionState) {
 	}
 }
 
-func (s *session) locked() bool { return s.m.o.Desktop != nil && s.m.o.Desktop().Locked }
-
-// secure reports whether the desktop is locked and the helper can show and
-// operate it.
-func (s *session) secure() bool {
-	return s.locked() && s.m.o.Secure != nil && s.m.o.Secure.Available()
-}
-
-// Video sources of a session.
-const (
-	modeDesktop = iota // the user's desktop, captured by this process
-	modeSecure         // the lock screen, captured by the helper
-	modeWait           // locked and no helper: nothing to show
-)
-
-func (s *session) mode() int {
-	switch {
-	case !s.locked():
-		return modeDesktop
-	case s.secure():
-		return modeSecure
-	}
-	return modeWait
-}
-
-// video runs the source that fits the desktop's state and changes over when
-// the desktop is locked or unlocked.
-func (s *session) video() {
-	secureFailures := 0
-	for s.ctx.Err() == nil {
-		mode := s.mode()
-		ctx, cancel := context.WithCancel(s.ctx)
-		go func() {
-			t := time.NewTicker(500 * time.Millisecond)
-			defer t.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-t.C:
-					if s.mode() != mode {
-						cancel()
-						return
-					}
-				}
-			}
-		}()
-		var err error
-		switch mode {
-		case modeDesktop:
-			err = s.m.src.Run(ctx, s.params, s.emit, s.setStatus)
-		case modeSecure:
-			err = s.secureVideo(ctx)
-		case modeWait:
-			<-ctx.Done()
-		}
-		changed := ctx.Err() != nil
-		cancel()
-		switch {
-		case s.ctx.Err() != nil:
-			return
-		case changed || err == nil:
-			secureFailures = 0
-		case mode == modeSecure:
-			// The lock screen may not be capturable for a moment while the
-			// desktop switches; keep trying, slowly.
-			if secureFailures++; secureFailures <= 3 {
-				logf("session %s: lock screen video: %v", s.id, err)
-			}
-			select {
-			case <-s.ctx.Done():
-			case <-time.After(2 * time.Second):
-			}
-		case s.mode() == modeDesktop:
-			logf("session %s: %v", s.id, err)
-			s.send(map[string]any{"t": "error", "message": err.Error()})
-			s.close("video_failed")
+// queueVideo queues a copy of a video packet with the viewer's own numbering.
+// begins is set for the first packet of a keyframe. A viewer that does not
+// wait and cannot keep up misses everything until the next keyframe.
+func (s *session) queueVideo(pkt *rtp.Packet, begins, wait bool) {
+	if !s.live.Load() {
+		// One that is still catching up would only fall behind again.
+		if !begins || len(s.queue) > queuePackets/4 {
 			return
 		}
+		s.skipped.Store(false)
+		s.joined.Store(true)
+		s.live.Store(true)
+	}
+	p := &rtp.Packet{Header: pkt.Header.Clone(), Payload: pkt.Payload}
+	p.SequenceNumber = s.videoSeq
+	if s.playoutDelayID != 0 {
+		_ = p.SetExtension(s.playoutDelayID, []byte{0, 0, 0}) // no less and no more than 0
+	}
+	if !s.enqueuePacket(outgoing{track: s.track, pkt: p}, wait) {
+		s.skip()
+		return
+	}
+	s.videoSeq++
+}
+
+func (s *session) queueAudio(pkt *rtp.Packet) {
+	if s.audioTrack == nil {
+		return
+	}
+	p := &rtp.Packet{Header: pkt.Header.Clone(), Payload: pkt.Payload}
+	p.SequenceNumber = s.audioSeq
+	if s.enqueuePacket(outgoing{track: s.audioTrack, pkt: p}, false) {
+		s.audioSeq++
 	}
 }
 
-func (s *session) setStatus(st Status) {
-	s.mu.Lock()
-	s.status = st
-	s.mu.Unlock()
-	if st.Capture != "native" {
-		s.params.tiles.reset() // nothing else clears them
-	}
-	s.send(map[string]any{"t": "status", "capture": st.Capture, "encoder": st.Encoder})
-}
-
-// requestKeyframe passes on that the viewer lost the picture.
-func (s *session) requestKeyframe() {
+func (s *session) enqueuePacket(o outgoing, wait bool) bool {
 	select {
-	case s.keyframe <- struct{}{}:
+	case s.queue <- o:
+		return true
 	default:
 	}
+	if !wait {
+		return false
+	}
+	select {
+	case s.queue <- o:
+		return true
+	case <-s.ctx.Done():
+		return false
+	}
 }
 
-// secureVideo has the helper capture the lock screen and forwards the RTP
-// it sends to a loopback port.
-func (s *session) secureVideo(ctx context.Context) error {
-	conn, rtcpConn, err := listenRTP()
-	if err != nil {
-		return err
+// skip leaves out video and tiles until the next keyframe.
+func (s *session) skip() {
+	s.live.Store(false)
+	s.skipped.Store(true)
+}
+
+// flush waits until everything queued has been sent.
+func (s *session) flush(ctx context.Context, limit <-chan time.Time) {
+	mark := newMark(1)
+	if !s.enqueuePacket(outgoing{mark: mark}, true) {
+		return
 	}
-	defer conn.Close()
-	defer rtcpConn.Close()
-	_ = conn.SetReadBuffer(4 << 20)
-	ended := make(chan error, 1)
-	go func() {
-		ended <- s.m.o.Secure.Video(ctx, SecureVideo{FPS: s.params.FPS, BitrateKbps: s.params.BitrateKbps,
-			Port: conn.LocalAddr().(*net.UDPAddr).Port, W: s.params.Display.W, H: s.params.Display.H})
-	}()
-	started, first := time.Now(), false
-	buf := make([]byte, 2048)
+	select {
+	case <-mark.reached:
+	case <-s.ctx.Done():
+	case <-ctx.Done():
+	case <-limit:
+		s.skip()
+	}
+}
+
+// sender writes the queue to the connection.
+func (s *session) sender() {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
 	for {
 		select {
-		case <-ctx.Done():
-			return nil
-		case err := <-ended:
-			if err == nil {
-				err = errors.New("the helper stopped the capture")
-			}
-			return err
-		default:
-		}
-		_ = conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		n, rerr := conn.Read(buf)
-		if rerr == nil && n > 12 {
-			pkt := &rtp.Packet{}
-			if pkt.Unmarshal(append([]byte(nil), buf[:n]...)) == nil {
-				if !first {
-					first = true
-					s.setStatus(Status{Capture: "lock", Encoder: "libx264"})
-				}
-				s.emit(pkt)
-			}
-		} else if !first && time.Since(started) > firstPacketTimeout {
-			return errors.New("the helper sent no video")
-		}
-	}
-}
-
-// splicer joins the RTP streams of successive pipeline runs into one: a
-// restarted pipeline begins a new stream with its own numbering.
-type splicer struct {
-	have    bool
-	ssrc    uint32
-	seqOff  uint16
-	tsOff   uint32
-	lastSeq uint16
-	lastTS  uint32
-}
-
-// apply renumbers pkt; step is the timestamp gap left between two streams.
-func (sp *splicer) apply(pkt *rtp.Packet, step uint32) {
-	if !sp.have || pkt.SSRC != sp.ssrc {
-		if sp.have {
-			sp.seqOff = sp.lastSeq + 1 - pkt.SequenceNumber
-			sp.tsOff = sp.lastTS + step - pkt.Timestamp
-		}
-		sp.have, sp.ssrc = true, pkt.SSRC
-	}
-	pkt.SequenceNumber += sp.seqOff
-	pkt.Timestamp += sp.tsOff
-	sp.lastSeq, sp.lastTS = pkt.SequenceNumber, pkt.Timestamp
-}
-
-// audio forwards sound on the negotiated track. A capture that failed on
-// the lock screen gets another chance on the user's desktop.
-func (s *session) audio() {
-	for s.ctx.Err() == nil {
-		startedLocked := s.locked()
-		err := s.m.aud.Run(s.ctx, func(pkt *rtp.Packet) {
-			s.audioSplice.apply(pkt, 480)
-			s.audioOn.Store(true)
-			_ = s.audioTrack.WriteRTP(pkt)
-		})
-		s.audioOn.Store(false)
-		if err == nil || s.ctx.Err() != nil {
+		case <-s.ctx.Done():
 			return
+		case o := <-s.queue:
+			s.write(o)
+		case <-t.C:
 		}
-		logf("session %s: audio: %v", s.id, err)
-		// The source has already tried to recover. Unlock can happen
-		// during those attempts or after the source gives up.
-		if !startedLocked && !s.locked() {
-			return
-		}
-		for s.locked() {
-			select {
-			case <-s.ctx.Done():
-				return
-			case <-time.After(time.Second):
-			}
+		// Having caught up, a viewer that was skipped needs a keyframe.
+		if s.skipped.Load() && len(s.queue) == 0 {
+			s.st.rejoin()
 		}
 	}
 }
 
-// emit forwards one video packet; the viewer sees a single stream that
-// resumes at the next keyframe after a pipeline restart.
-func (s *session) emit(pkt *rtp.Packet) {
-	s.videoSplice.apply(pkt, uint32(90000/s.params.FPS))
-	s.packets.Add(1)
-	if pkt.Marker {
-		s.frames.Add(1)
+func (s *session) write(o outgoing) {
+	if o.mark != nil {
+		o.mark.hit()
+		return
 	}
-	if s.playoutDelayID != 0 {
-		_ = pkt.SetExtension(s.playoutDelayID, []byte{0, 0, 0}) // no less and no more than 0
+	if o.track == s.track {
+		s.packets.Add(1)
+		if o.pkt.Marker {
+			s.frames.Add(1)
+		}
 	}
-	_ = s.track.WriteRTP(pkt)
+	_ = o.track.WriteRTP(o.pkt)
 }
 
-// interactive reports whether the person is operating the desktop right now.
+func (s *session) tileChannel() tileChannel {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tileDC
+}
+
+// interactive reports whether the person did something a moment ago.
 func (s *session) interactive() bool {
 	t := s.operated.Load()
 	return t != 0 && time.Since(time.Unix(0, t)) < interactiveFor
@@ -378,7 +323,9 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 		// The page says when it can show tiles in step with the video.
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 			if string(msg.Data) == "on" {
-				s.params.tiles.attach(dc)
+				s.mu.Lock()
+				s.tileDC = dc
+				s.mu.Unlock()
 			}
 		})
 	case "control":
@@ -387,8 +334,8 @@ func (s *session) onDataChannel(dc *webrtc.DataChannel) {
 			s.control = dc
 			s.mu.Unlock()
 			s.send(map[string]any{"t": "hello", "session_id": s.id, "holder": s.holder})
-			go s.cursor()
-			go s.clipboard()
+			s.st.greet(s)
+			s.m.announce()
 		})
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) { s.onControl(msg.Data) })
 	}
@@ -420,6 +367,7 @@ func (s *session) onControl(data []byte) {
 	var msg struct {
 		T     string         `json:"t"`
 		Stats map[string]any `json:"stats"`
+		Force bool           `json:"force"`
 	}
 	if json.Unmarshal(data, &msg) != nil {
 		return
@@ -434,13 +382,17 @@ func (s *session) onControl(data []byte) {
 		s.mu.Lock()
 		s.client = msg.Stats
 		s.mu.Unlock()
+	case "take":
+		s.m.take(s, msg.Force)
+	case "yield":
+		s.m.yield(s)
 	case "release":
 		go s.close("released")
 	}
 }
 
 func (s *session) enqueue(data []byte) {
-	if len(data) > maxMessage {
+	if len(data) > maxMessage || !s.controls() {
 		return
 	}
 	var msg message
@@ -507,18 +459,23 @@ func button(b int) (input.Button, bool) {
 
 // point clamps a position to the viewed display.
 func (s *session) point(x, y int) input.Point {
-	d := s.params.Display
+	d := s.st.display
 	return input.Point{X: min(max(x, d.X), d.X+d.W-1), Y: min(max(y, d.Y), d.Y+d.H-1)}
 }
 
 func (s *session) apply(msg message) {
-	if s.secure() {
+	// Control may have passed on while the event waited; what is held is
+	// still let go of.
+	if msg.T != "rel" && !s.controls() {
+		return
+	}
+	if s.m.secure() {
 		s.applySecure(msg)
 		return
 	}
 	switch msg.T {
 	case "kd", "tx", "md", "mu", "mw":
-		s.params.BeforeInput.run()
+		s.st.hook.run()
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
 	defer cancel()
@@ -654,40 +611,11 @@ func (s *session) releaseHeld(x *input.Exec) {
 	}
 }
 
-// cursor sends the pointer shape whenever it changes; the page shows it as
-// its own cursor, so moving the mouse is not delayed by the video.
-func (s *session) cursor() {
-	t := time.NewTicker(100 * time.Millisecond)
-	defer t.Stop()
-	var last uint64
-	hidden := false
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-t.C:
-		}
-		ctx, cancel := context.WithTimeout(s.ctx, time.Second)
-		state, err := s.m.o.Screen.Cursor(ctx)
-		var img *cursorShape
-		if err == nil && state.Visible {
-			img, err = s.shape(ctx)
-		}
-		cancel()
-		if err != nil {
-			continue
-		}
-		if !state.Visible {
-			if !hidden {
-				hidden, last = true, 0
-				s.send(map[string]any{"t": "cursor", "hidden": true})
-			}
-			continue
-		}
-		if img.sum != last || hidden {
-			hidden, last = false, img.sum
-			s.send(map[string]any{"t": "cursor", "w": img.w, "h": img.h, "hx": img.hx, "hy": img.hy, "png": img.png()})
-		}
+// letGo releases what the person holds, after control has passed on.
+func (s *session) letGo() {
+	select {
+	case s.events <- message{T: "rel"}:
+	case <-s.ctx.Done():
 	}
 }
 
@@ -699,8 +627,8 @@ type cursorShape struct {
 
 func (c *cursorShape) png() string { return base64.StdEncoding.EncodeToString(c.encode()) }
 
-func (s *session) shape(ctx context.Context) (*cursorShape, error) {
-	ci, err := s.m.o.Screen.CursorImage(ctx)
+func (st *stream) shape(ctx context.Context) (*cursorShape, error) {
+	ci, err := st.m.o.Screen.CursorImage(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -713,45 +641,6 @@ func (s *session) shape(ctx context.Context) (*cursorShape, error) {
 		_ = png.Encode(&buf, ci.Image)
 		return buf.Bytes()
 	}}, nil
-}
-
-// clipboard tells the page when the desktop's clipboard changes, so text
-// copied there can be pasted on the viewer's machine. Only changes made
-// after the session began are sent.
-func (s *session) clipboard() {
-	cb := s.m.o.Clipboard
-	if cb == nil {
-		return
-	}
-	last, ok := cb.Sequence()
-	if !ok {
-		return
-	}
-	t := time.NewTicker(300 * time.Millisecond)
-	defer t.Stop()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-t.C:
-		}
-		seq, _ := cb.Sequence()
-		if seq == last {
-			continue
-		}
-		last = seq
-		ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
-		content, err := cb.Read(ctx)
-		cancel()
-		if err != nil || content.Text == nil || *content.Text == "" {
-			continue
-		}
-		if len(*content.Text) > MaxClipboardText {
-			s.send(map[string]any{"t": "clip", "large": true})
-			continue
-		}
-		s.send(map[string]any{"t": "clip", "text": *content.Text})
-	}
 }
 
 // watch ends a session that never connects or that has been idle too long,
@@ -769,15 +658,14 @@ func (s *session) watch() {
 		}
 		// operable: the helper shows the lock screen, so it can be unlocked
 		// from the page.
-		if locked, operable := s.locked(), s.secure(); locked != wasLocked || operable != wasOperable {
+		if locked, operable := s.m.locked(), s.m.secure(); locked != wasLocked || operable != wasOperable {
 			wasLocked, wasOperable = locked, operable
 			s.send(map[string]any{"t": "desk", "locked": locked, "operable": operable})
 		}
-		s.m.tendDisplay(s.vsize, s.scale)
 		// Told once the page listens, and again whenever it changes (the
 		// lid is opened or closed).
 		// The lock screen's video also carries the pointer.
-		if e := s.m.cursorEmbedded() || s.secure(); s.listening() && (!embeddedSent || e != embedded) {
+		if e := s.m.cursorEmbedded() || s.m.secure(); s.listening() && (!embeddedSent || e != embedded) {
 			embedded, embeddedSent = e, true
 			s.send(map[string]any{"t": "pointer", "embedded": e})
 		}
@@ -800,8 +688,9 @@ func (s *session) watch() {
 	}
 }
 
-// close ends the session once: the page is told why, held keys and buttons
-// are released, the encoder stops and the desktop becomes free.
+// close ends the session once: the page is told why and held keys and buttons
+// are released. Control becomes free, and with the last viewer the capture
+// stops.
 func (s *session) close(reason string) {
 	s.closeOnce.Do(func() {
 		s.send(map[string]any{"t": "bye", "reason": reason})
@@ -815,14 +704,9 @@ func (s *session) close(reason string) {
 		if s.pc != nil {
 			_ = s.pc.Close()
 		}
-		// The encoder has stopped by now; a replaced session leaves the
-		// monitor for its successor.
-		if reason != "replaced" {
-			s.m.releaseDisplay()
-		}
-		s.m.release(s)
+		s.m.remove(s)
 		s.m.event("remote_close", map[string]string{"session_id": s.id, "holder": s.holder, "remote": s.remote, "reason": reason,
-			"duration_ms": strconv.FormatInt(s.m.o.Now().Sub(s.started).Milliseconds(), 10),
+			"duration_ms": durationMS(s.m.o.Now().Sub(s.started)),
 			"key_events":  strconv.FormatUint(s.keyEvents.Load(), 10), "mouse_events": strconv.FormatUint(s.mouseEvents.Load(), 10)})
 		close(s.done)
 	})

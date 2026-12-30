@@ -1,7 +1,8 @@
 // Package remote implements the web remote desktop
 // (docs/remote-desktop-design.md): a browser receives the desktop as a WebRTC
 // video track and sends mouse and keyboard events back over data channels.
-// One person uses the desktop at a time; the session is the lease.
+// Any number of people watch; one at a time has control of the desktop, and
+// while someone does the input API is refused.
 package remote
 
 import (
@@ -11,8 +12,10 @@ import (
 	"encoding/hex"
 	"log"
 	"net"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/ice/v4"
@@ -111,7 +114,10 @@ type Desktop struct {
 // control message; longer text is fetched by the page from /v1/clipboard.
 const MaxClipboardText = 32 << 10
 
-// Manager owns the single remote session.
+// maxViewers bounds how many can watch at once.
+const maxViewers = 10
+
+// Manager owns the sessions, the stream they share and who has control.
 type Manager struct {
 	o   Options
 	src Source
@@ -124,9 +130,14 @@ type Manager struct {
 	mux      *ice.MultiUDPMuxDefault
 	tcpMux   *ice.TCPMuxDefault
 
-	mu     sync.Mutex
-	cur    *session
-	closed bool
+	// controller is the session that operates the desktop, nil if none does.
+	// It changes under mu.
+	controller atomic.Pointer[session]
+
+	mu       sync.Mutex
+	sessions []*session // in the order they came
+	st       *stream    // while there are sessions
+	closed   bool
 }
 
 // New returns a Manager. Nothing is opened until the first session.
@@ -230,8 +241,11 @@ func (m *Manager) init() error {
 // OpenRequest asks for the desktop.
 type OpenRequest struct {
 	SDP string
-	// Holder names the person, shown to others while the desktop is taken.
+	// Holder names the person, shown to the others.
 	Holder string
+	// View only watches. Otherwise the session takes control, and is refused
+	// while someone else has it.
+	View bool
 	// ClientID identifies a browser tab so its reconnect replaces its own
 	// earlier session instead of being refused.
 	ClientID    string
@@ -254,12 +268,16 @@ type OpenResult struct {
 	FPS           int           `json:"fps"`
 	BitrateKbps   int           `json:"bitrate_kbps"`
 	IdleReleaseMS int64         `json:"idle_release_ms"`
+	// Mode is "control" or "view".
+	Mode string `json:"mode"`
 }
 
-// Info describes the session for the list endpoint.
+// Info describes a session for the list endpoint.
 type Info struct {
-	SessionID   string     `json:"session_id"`
-	Holder      string     `json:"holder"`
+	SessionID string `json:"session_id"`
+	Holder    string `json:"holder"`
+	// Mode is "control" for the one who operates the desktop, else "view".
+	Mode        string     `json:"mode"`
 	Remote      string     `json:"remote"`
 	State       string     `json:"state"`
 	StartedAt   time.Time  `json:"started_at"`
@@ -281,21 +299,89 @@ type Info struct {
 // SecureAvailable reports whether the lock screen can be shown and operated.
 func (m *Manager) SecureAvailable() bool { return m.o.Secure != nil && m.o.Secure.Available() }
 
-// InUse returns the error given to anyone else while the desktop is taken,
-// or nil when it is free.
+func (m *Manager) locked() bool { return m.o.Desktop != nil && m.o.Desktop().Locked }
+
+// secure reports whether the desktop is locked and the helper can show and
+// operate it.
+func (m *Manager) secure() bool { return m.locked() && m.SecureAvailable() }
+
+// InUse returns the error given to the input API and to others who want
+// control while someone has it, or nil when nobody does. Watching does not
+// count.
 func (m *Manager) InUse() error {
-	m.mu.Lock()
-	s := m.cur
-	m.mu.Unlock()
-	if s == nil {
-		return nil
+	if s := m.controller.Load(); s != nil {
+		return inUse(s)
 	}
-	return inUse(s)
+	return nil
 }
 
 func inUse(s *session) *protocol.Error {
-	return protocol.Errorf(protocol.CodeConflict, "the desktop is in use by %s since %s", s.holder, s.started.UTC().Format(time.RFC3339)).
-		WithReason(protocol.ReasonRemoteInUse).WithDetail("holder", s.holder).WithDetail("since", s.started.UTC().Format(time.RFC3339))
+	return protocol.Errorf(protocol.CodeConflict, "%s has control of the desktop", s.holder).
+		WithReason(protocol.ReasonRemoteInUse).WithDetail("holder", s.holder).WithDetail("since", time.Unix(0, s.taken.Load()).UTC().Format(time.RFC3339))
+}
+
+// take gives s control. While someone else has it, that takes force.
+func (m *Manager) take(s *session, force bool) bool {
+	m.mu.Lock()
+	old := m.controller.Load()
+	if s.ctx.Err() != nil || m.closed || old != nil && old != s && !force {
+		m.mu.Unlock()
+		if old != nil {
+			s.send(map[string]any{"t": "refused", "holder": old.holder})
+		}
+		return false
+	}
+	s.mu.Lock()
+	s.lastInput = m.o.Now()
+	s.mu.Unlock()
+	if old != s {
+		s.taken.Store(m.o.Now().UnixNano())
+	}
+	m.controller.Store(s)
+	m.mu.Unlock()
+	if old == s {
+		return true
+	}
+	details := map[string]string{"session_id": s.id, "holder": s.holder, "action": "take"}
+	if old != nil {
+		old.letGo()
+		details["from"] = old.holder
+	}
+	m.event("remote_control", details)
+	s.st.retune()
+	m.announce()
+	return true
+}
+
+// yield gives control back. Agents can operate the desktop again.
+func (m *Manager) yield(s *session) {
+	m.mu.Lock()
+	had := m.controller.CompareAndSwap(s, nil)
+	m.mu.Unlock()
+	if !had {
+		return
+	}
+	s.letGo()
+	m.event("remote_control", map[string]string{"session_id": s.id, "holder": s.holder, "action": "yield"})
+	m.announce()
+}
+
+// announce tells every page who has control and who is there.
+func (m *Manager) announce() {
+	m.mu.Lock()
+	sessions, c := m.sessions, m.controller.Load()
+	m.mu.Unlock()
+	names := make([]string, len(sessions))
+	for i, s := range sessions {
+		names[i] = s.holder
+	}
+	holder := ""
+	if c != nil {
+		holder = c.holder
+	}
+	for _, s := range sessions {
+		s.send(map[string]any{"t": "who", "controller": holder, "you": s == c, "viewers": names})
+	}
 }
 
 func newID() string {
@@ -344,7 +430,9 @@ func (m *Manager) Open(ctx context.Context, r OpenRequest) (*OpenResult, error) 
 		p.BitrateKbps = defaultBitrate(display.Bounds)
 	}
 
-	// The lease is taken before any slow work so two callers cannot both
+	vsize, vscale := m.virtualGeometry(display)
+
+	// Control is taken before any slow work so two callers cannot both
 	// proceed; a failed setup releases it.
 	m.mu.Lock()
 	if m.closed {
@@ -352,39 +440,65 @@ func (m *Manager) Open(ctx context.Context, r OpenRequest) (*OpenResult, error) 
 		return nil, protocol.Errorf(protocol.CodeIOFailed, "vm-agent is shutting down")
 	}
 	var replaced *session
-	if cur := m.cur; cur != nil {
-		if r.ClientID == "" || cur.clientID != r.ClientID {
-			m.mu.Unlock()
-			return nil, inUse(cur)
+	for _, x := range m.sessions {
+		if r.ClientID != "" && x.clientID == r.ClientID {
+			replaced = x
 		}
-		replaced = cur
 	}
-	s := newSession(m, r, p)
-	m.cur = s
+	c := m.controller.Load()
+	// A page that reconnects keeps the control it had.
+	control := !r.View || c != nil && c == replaced
+	switch {
+	case control && c != nil && c != replaced:
+		m.mu.Unlock()
+		return nil, inUse(c)
+	case replaced == nil && len(m.sessions) >= maxViewers:
+		m.mu.Unlock()
+		return nil, protocol.Errorf(protocol.CodeConflict, "%d people are watching already", maxViewers)
+	}
+	st, fresh := m.st, m.st == nil
+	if fresh {
+		st = newStream(m, p, vsize, vscale)
+		m.st = st
+	}
+	s := newSession(m, st, r, p)
+	m.sessions = append(m.sessions[:len(m.sessions):len(m.sessions)], s)
+	if control {
+		s.taken.Store(m.o.Now().UnixNano())
+		if c != nil {
+			s.taken.Store(c.taken.Load())
+		}
+		m.controller.Store(s)
+	}
 	m.mu.Unlock()
 	if replaced != nil {
 		replaced.close("replaced")
 	}
-	// With no active display (a closed lid) a virtual monitor is added, of
-	// the size and scale the desktop already has, so that capture can use
-	// Desktop Duplication. It is removed when the session ends.
-	vsize, vscale := m.virtualGeometry(display)
-	s.vsize, s.scale = vsize, vscale
-	vdisplay := m.ensureDisplay(vsize, vscale)
+	vdisplay := ""
+	if fresh {
+		// With no active display (a closed lid) a virtual monitor is added,
+		// of the size and scale the desktop already has, so that capture can
+		// use Desktop Duplication. It is removed when the last viewer goes.
+		vdisplay = m.ensureDisplay(vsize, vscale)
+	}
 
 	answer, err := m.connect(ctx, s, r.SDP)
 	if err != nil {
 		s.close("setup_failed")
 		return nil, err
 	}
-	details := map[string]string{"session_id": s.id, "holder": s.holder, "remote": s.remote}
+	mode := ModeView
+	if control {
+		mode = ModeControl
+	}
+	details := map[string]string{"session_id": s.id, "holder": s.holder, "remote": s.remote, "mode": mode}
 	if vdisplay != "" {
 		details["virtual_display"] = vdisplay
 	}
 	m.event("remote_open", details)
 	go s.watch()
-	return &OpenResult{SessionID: s.id, SDP: advertise(answer, r.Host), Display: display.Bounds, Scale: display.Scale, FPS: p.FPS,
-		BitrateKbps: p.BitrateKbps, IdleReleaseMS: m.o.IdleRelease.Milliseconds()}, nil
+	return &OpenResult{SessionID: s.id, SDP: advertise(answer, r.Host), Display: st.display, Scale: display.Scale, FPS: p.FPS,
+		BitrateKbps: p.BitrateKbps, IdleReleaseMS: m.o.IdleRelease.Milliseconds(), Mode: mode}, nil
 }
 
 func (m *Manager) connect(ctx context.Context, s *session, offer string) (string, error) {
@@ -415,7 +529,7 @@ func (m *Manager) connect(ctx context.Context, s *session, offer string) (string
 			for _, pkt := range pkts {
 				switch pkt.(type) {
 				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
-					s.requestKeyframe()
+					s.st.requestKeyframe()
 				}
 			}
 		}
@@ -466,36 +580,38 @@ func (m *Manager) connect(ctx context.Context, s *session, offer string) (string
 	return pc.LocalDescription().SDP, nil
 }
 
-// Sessions lists the current session, if any.
+func (m *Manager) list() []*session {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.sessions
+}
+
+// Sessions lists everyone who watches or operates the desktop.
 func (m *Manager) Sessions() []Info {
-	m.mu.Lock()
-	s := m.cur
-	m.mu.Unlock()
-	if s == nil {
-		return []Info{}
+	out := []Info{}
+	for _, s := range m.list() {
+		out = append(out, s.info())
 	}
-	return []Info{s.info()}
+	return out
 }
 
-// Close ends the session with the given id, releasing the desktop.
+// Close ends the session with the given id.
 func (m *Manager) Close(id string) error {
-	m.mu.Lock()
-	s := m.cur
-	m.mu.Unlock()
-	if s == nil || s.id != id {
-		return protocol.Errorf(protocol.CodeNotFound, "no remote session %q", id)
+	for _, s := range m.list() {
+		if s.id == id {
+			s.close("released")
+			return nil
+		}
 	}
-	s.close("released")
-	return nil
+	return protocol.Errorf(protocol.CodeNotFound, "no remote session %q", id)
 }
 
-// Shutdown ends the session and refuses new ones.
+// Shutdown ends the sessions and refuses new ones.
 func (m *Manager) Shutdown() {
 	m.mu.Lock()
 	m.closed = true
-	s := m.cur
 	m.mu.Unlock()
-	if s != nil {
+	for _, s := range m.list() {
 		s.close("agent_shutdown")
 	}
 	m.releaseDisplay()
@@ -515,12 +631,24 @@ func (m *Manager) UDPAddrs() []net.Addr {
 	return m.mux.GetListenAddresses()
 }
 
-func (m *Manager) release(s *session) {
+// remove forgets a session. With the last one the stream ends.
+func (m *Manager) remove(s *session) {
+	s.st.leave(s)
 	m.mu.Lock()
-	if m.cur == s {
-		m.cur = nil
+	m.controller.CompareAndSwap(s, nil)
+	m.sessions = slices.DeleteFunc(slices.Clone(m.sessions), func(x *session) bool { return x == s })
+	last := len(m.sessions) == 0
+	if last {
+		m.st = nil
 	}
 	m.mu.Unlock()
+	if last {
+		s.st.cancel()
+		m.releaseDisplay()
+		return
+	}
+	s.st.retune()
+	m.announce()
 }
 
 func (m *Manager) event(kind string, details map[string]string) {

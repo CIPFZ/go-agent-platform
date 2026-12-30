@@ -126,10 +126,35 @@ func TestRemoteSessionHoldsTheDesktop(t *testing.T) {
 		t.Fatalf("click after release = %d %+v", r.Status, r.Error)
 	}
 
+	// Someone who only watches is in nobody's way.
+	var watched []string
+	for _, name := range []string{"carol", "dave"} {
+		var res remote.OpenResult
+		r := e.call("POST", "/v1/remote/sessions", map[string]any{"sdp": browserOffer(t), "holder": name, "client_id": name, "mode": "view"})
+		if r.Status != 200 || json.Unmarshal(r.Result, &res) != nil || res.Mode != "view" {
+			t.Fatalf("open to watch = %d %+v", r.Status, r.Error)
+		}
+		watched = append(watched, res.SessionID)
+	}
+	if r := e.call("POST", "/v1/input/mouse/click", click); r.Status != 200 {
+		t.Fatalf("click while watched = %d %+v", r.Status, r.Error)
+	}
+	if r := e.call("GET", "/v1/remote/sessions", nil); strings.Count(string(r.Result), `"mode":"view"`) != 2 {
+		t.Fatalf("list = %s", r.Result)
+	}
+	if r := e.call("POST", "/v1/remote/sessions", map[string]any{"sdp": "x", "holder": "a", "mode": "both"}); r.Status != 400 {
+		t.Fatalf("mode both = %d", r.Status)
+	}
+	for _, id := range watched {
+		if r := e.call("DELETE", "/v1/remote/sessions/"+id, nil); r.Status != 200 {
+			t.Fatalf("delete = %d", r.Status)
+		}
+	}
+
 	kinds := map[string]string{}
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && len(kinds) < 2; time.Sleep(10 * time.Millisecond) {
 		for _, ev := range e.audit.List() {
-			if strings.HasPrefix(ev.Kind, "remote_") {
+			if strings.HasPrefix(ev.Kind, "remote_") && ev.Details["holder"] == "alice" {
 				kinds[ev.Kind] = ev.Details["holder"] + "/" + ev.Details["reason"]
 			}
 		}
