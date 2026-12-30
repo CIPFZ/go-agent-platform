@@ -12,26 +12,26 @@ import (
 
 	"github.com/pion/rtp"
 
+	"github.com/CIPFZ/go-agent-platform/internal/actions/screen"
 	"github.com/CIPFZ/go-agent-platform/internal/protocol"
 )
 
 // stream is the desktop's picture and sound, captured and encoded once for
 // everyone who watches. It runs while anyone does.
 type stream struct {
-	m      *Manager
-	ctx    context.Context
-	cancel context.CancelFunc
-	// display is what every viewer sees; vsize and scale are what a virtual
-	// monitor is given.
-	display protocol.Rect
-	vsize   protocol.Rect
-	scale   float64
-
+	m        *Manager
+	ctx      context.Context
+	cancel   context.CancelFunc
 	keyframe chan struct{}
 	hook     *InputHook
 	tiles    *tileSender
 
-	mu        sync.Mutex
+	mu sync.Mutex
+	// display is what every viewer sees; vsize and scale are what a virtual
+	// monitor is given.
+	display   protocol.Rect
+	vsize     protocol.Rect
+	scale     float64
 	fps       int
 	kbps      int
 	viewers   []*session // connected, in the order they came
@@ -66,6 +66,13 @@ func (st *stream) params() Params {
 	defer st.mu.Unlock()
 	return Params{FPS: st.fps, BitrateKbps: st.kbps, Display: st.display, Keyframe: st.keyframe, BeforeInput: st.hook,
 		Interactive: st.interactive, tiles: st.tiles, departed: st.departed}
+}
+
+// area is the display everyone sees, in API coordinates.
+func (st *stream) area() protocol.Rect {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.display
 }
 
 // interactive reports whether a person is operating the desktop right now.
@@ -547,8 +554,9 @@ func (st *stream) cursor() {
 // were told before.
 func (st *stream) greet(v *session) {
 	st.mu.Lock()
-	status := st.status
+	status, display := st.status, st.display
 	st.mu.Unlock()
+	v.send(displayMessage(display)) // it may have changed since the session was opened
 	if status.Capture != "" {
 		v.send(statusMessage(status))
 	}
@@ -605,18 +613,65 @@ func (st *stream) clipboard() {
 	}
 }
 
-// tend looks after the virtual monitor.
+// tend looks after the virtual monitor and follows the primary display when
+// its resolution changes or another one takes its place.
 func (st *stream) tend() {
-	t := time.NewTicker(time.Second)
+	const period, tendEvery = 250 * time.Millisecond, 4
+	t := time.NewTicker(period)
 	defer t.Stop()
-	for {
+	var seen protocol.Rect
+	for n := 1; ; n++ {
 		select {
 		case <-st.ctx.Done():
 			return
 		case <-t.C:
-			st.m.tendDisplay(st.vsize, st.scale)
+		}
+		if n%tendEvery == 0 {
+			st.mu.Lock()
+			vsize, scale := st.vsize, st.scale
+			st.mu.Unlock()
+			st.m.tendDisplay(vsize, scale)
+		}
+		ctx, cancel := context.WithTimeout(st.ctx, time.Second)
+		displays, err := st.m.o.Screen.Displays(ctx)
+		cancel()
+		if err != nil || len(displays) == 0 || displays[0].Bounds.W <= 0 || displays[0].Bounds.H <= 0 {
+			continue // in the middle of a change
+		}
+		d := displays[0]
+		if d.Bounds != st.area() && d.Bounds == seen {
+			st.follow(d)
+		}
+		seen = d.Bounds
+	}
+}
+
+// follow changes over to the display as it is now.
+func (st *stream) follow(d screen.Display) {
+	st.m.rememberDisplay(d)
+	vsize, scale := st.m.virtualGeometry(d)
+	st.mu.Lock()
+	logf("the display changed from %dx%d to %dx%d", st.display.W, st.display.H, d.Bounds.W, d.Bounds.H)
+	st.display, st.vsize, st.scale = d.Bounds, vsize, scale
+	for _, v := range st.viewers {
+		if v.autoKbps {
+			v.kbps = defaultBitrate(d.Bounds)
 		}
 	}
+	st.mu.Unlock()
+	// Positions on the old display mean nothing on the new one.
+	st.tiles.reset()
+	st.send(displayMessage(d.Bounds))
+	st.retune()
+	st.mu.Lock()
+	if st.restart != nil {
+		st.restart()
+	}
+	st.mu.Unlock()
+}
+
+func displayMessage(d protocol.Rect) map[string]any {
+	return map[string]any{"t": "display", "x": d.X, "y": d.Y, "w": d.W, "h": d.H}
 }
 
 func durationMS(d time.Duration) string { return strconv.FormatInt(d.Milliseconds(), 10) }

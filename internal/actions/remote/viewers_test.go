@@ -368,3 +368,36 @@ func TestTilesReachEveryoneOrNobody(t *testing.T) {
 		t.Error("frames are repeated although nobody joined")
 	}
 }
+
+// When the resolution changes everyone goes on with the new one: the picture,
+// the positions of the input and those who join later.
+func TestFollowsTheResolution(t *testing.T) {
+	e := newEnv(t, 0)
+	alice := e.watch(t, "alice")
+	if m := alice.message("display"); m["w"] != float64(1920) {
+		t.Fatalf("told %v", m)
+	}
+	alice.send(alice.control, `{"t":"take"}`)
+	alice.who("alice")
+	if p := <-e.runs; p.Display.W != 1920 {
+		t.Fatalf("captures %+v", p.Display)
+	}
+	e.size.Store(&protocol.Rect{X: 10, W: 1280, H: 720})
+	if m := alice.message("display"); m["w"] != float64(1280) || m["h"] != float64(720) || m["x"] != float64(10) {
+		t.Fatalf("told %v", m)
+	}
+	// The bitrate goes by the size, as nobody asked for another.
+	for p := range e.runs {
+		if p.Display.W == 1280 && p.BitrateKbps == defaultBitrate(p.Display) {
+			break
+		}
+	}
+	alice.send(alice.input, `{"t":"md","b":0,"x":1900,"y":1000}`)
+	waitFor(t, "a click within the new display", func() bool { return contains(e.in.calls(), "move 1289,719", "button left true") })
+
+	v := newViewer(t)
+	res, err := e.m.Open(context.Background(), OpenRequest{SDP: v.offer, Holder: "bob", View: true})
+	if err != nil || res.Display.W != 1280 {
+		t.Fatalf("bob gets %+v, %v", res, err)
+	}
+}

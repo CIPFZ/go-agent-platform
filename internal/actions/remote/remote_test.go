@@ -52,10 +52,19 @@ func (f *fakeInput) TypeScancode(r rune) error           { f.add("scan %c", r); 
 func (f *fakeInput) Begin() error                        { return nil }
 func (f *fakeInput) End()                                {}
 
-type fakeScreen struct{}
+// fakeScreen has one display: size, or 1920x1080.
+type fakeScreen struct {
+	size *atomic.Pointer[protocol.Rect]
+}
 
-func (fakeScreen) Displays() ([]screen.Display, error) {
-	return []screen.Display{{Index: 0, Bounds: protocol.Rect{W: 1920, H: 1080}, Scale: 1, Primary: true}}, nil
+func (f fakeScreen) Displays() ([]screen.Display, error) {
+	bounds := protocol.Rect{W: 1920, H: 1080}
+	if f.size != nil {
+		if r := f.size.Load(); r != nil {
+			bounds = *r
+		}
+	}
+	return []screen.Display{{Index: 0, Bounds: bounds, Scale: 1, Primary: true}}, nil
 }
 func (fakeScreen) Capture(protocol.Rect) (*image.RGBA, error) { return nil, errors.New("not used") }
 func (fakeScreen) Cursor() (screen.Cursor, error) {
@@ -241,12 +250,13 @@ type env struct {
 	in     *fakeInput
 	events chan string
 	runs   chan Params
+	size   atomic.Pointer[protocol.Rect] // of the display
 }
 
 func newEnv(t *testing.T, idle time.Duration) *env {
 	t.Helper()
 	e := &env{in: &fakeInput{}, events: make(chan string, 16), runs: make(chan Params, 4)}
-	e.m = New(Options{Input: input.NewService(e.in), Screen: screen.NewService(fakeScreen{}), Source: fakeSource{runs: e.runs},
+	e.m = New(Options{Input: input.NewService(e.in), Screen: screen.NewService(fakeScreen{&e.size}), Source: fakeSource{runs: e.runs},
 		Loopback: true, IdleRelease: idle,
 		OnEvent: func(kind string, d map[string]string) { e.events <- kind + ":" + d["reason"] }})
 	t.Cleanup(e.m.Shutdown)

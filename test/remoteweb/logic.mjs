@@ -25,7 +25,7 @@ const video = {
 };
 const tileCanvas = { style: {}, width: 0, height: 0 };
 const ctx = vm.createContext({
-  tileCanvas, resetTiles() {}, setControl() {}, wanted: false, hadControl: false,
+  tileCanvas, redrawTiles() {}, resetTiles() {}, setControl() {}, wanted: false, hadControl: false,
   $: () => fit, stage, video, window: { devicePixelRatio: 2 },
   document: { visibilityState: 'visible' }, applyCursor() {},
   session: { display: { x: -100, y: 50, w: 2560, h: 1600 } },
@@ -114,7 +114,8 @@ console.log('PASS: page syntax, 30 geometry cases, DPR-2 native size, scrolled/c
   erase(4, 0x25, 0, 0, 0, 40, 40); await settle(); assert.equal(px.has('10,0'), false, 'its frame was shown already');
   erase(5, 0x9000, 0, 50, 50, 10, 10); await settle(); assert.equal(px.get('50,50'), 3);
   tctx.time = 2000; tctx.eraseTiles(); assert.equal(px.has('50,50'), false, 'not kept for ever without frames');
-  tile(6, 50, 50, 9); erase(7, 0, 1, 0, 0, 65535 - 65535 % 10, 100); await settle(); assert.equal(px.size, 0, 'removed at once'); assert.equal(tctx.tileCanvas.hidden, true, 'an empty canvas is hidden');
+  tile(6, 50, 50, 9); await settle(); px.clear(); tctx.redrawTiles(); assert.equal(px.get('50,50'), 9, 'drawn again after the canvas was resized');
+  erase(7, 0, 1, 0, 0, 65535 - 65535 % 10, 100); await settle(); assert.equal(px.size, 0, 'removed at once'); assert.equal(tctx.tileCanvas.hidden, true, 'an empty canvas is hidden');
   console.log('PASS: tiles over the video');
 }
 

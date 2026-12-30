@@ -256,6 +256,7 @@ async function connect() {
 
 function onControl(m) {
   if (m.t === 'status') { status = m; }
+  else if (m.t === 'display') { if (session) { session.display = { x: m.x, y: m.y, w: m.w, h: m.h }; applyCursor(); } }
   else if (m.t === 'who') { setControl(m); }
   else if (m.t === 'refused') { askForce(m.holder); }
   else if (m.t === 'pos') { pointerPos = m; placePointer(); }
@@ -337,7 +338,7 @@ function layoutPicture() {
   video.style.marginLeft = Math.max(0, Math.round((bounds.left + left) * dpr) / dpr - bounds.left) + 'px';
   video.style.marginTop = Math.max(0, Math.round((bounds.top + top) * dpr) / dpr - bounds.top) + 'px';
   // The tiles lie exactly on the picture, pixel for pixel.
-  if (tileCanvas.width !== w || tileCanvas.height !== h) { tileCanvas.width = w; tileCanvas.height = h; }
+  if (tileCanvas.width !== w || tileCanvas.height !== h) { tileCanvas.width = w; tileCanvas.height = h; redrawTiles(); }
   tileCanvas.style.width = video.style.width; tileCanvas.style.height = video.style.height;
   tileCanvas.style.left = video.style.marginLeft; tileCanvas.style.top = video.style.marginTop;
   applyCursor();
@@ -392,6 +393,11 @@ function onTileMessage(data) {
     for (let o = 10; o + 8 <= data.byteLength; o += 8) erasure.rects.push(rect(o));
     tileWork = tileWork.then(() => { if (me === pc) { tileErasures.push(erasure); eraseTiles(); } });
   }
+}
+// Resizing the canvas, when the remote resolution changes, empties it.
+function redrawTiles() {
+  const g = tileCanvas.getContext('2d');
+  for (const t of shownTiles) g.drawImage(t.image, t.rect[0], t.rect[1]);
 }
 const covers = (a, b) => a[0] <= b[0] && a[1] <= b[1] && a[0] + a[2] >= b[0] + b[2] && a[1] + a[3] >= b[1] + b[3];
 function drawTile(tile) {

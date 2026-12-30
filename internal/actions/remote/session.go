@@ -58,6 +58,7 @@ type session struct {
 	taken    atomic.Int64 // when it took control, Unix nanoseconds
 	fps      int
 	kbps     int
+	autoKbps bool // kbps goes by the size of the display
 
 	// playoutDelayID is the negotiated id of the extension, 0 for none.
 	playoutDelayID uint8
@@ -139,7 +140,7 @@ const (
 func newSession(m *Manager, st *stream, r OpenRequest, p Params) *session {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &session{m: m, st: st, id: newID(), holder: r.Holder, clientID: r.ClientID, remote: r.RemoteAddr, started: m.o.Now(),
-		fps: p.FPS, kbps: p.BitrateKbps, ctx: ctx, cancel: cancel, events: make(chan message, eventBacklog), done: make(chan struct{}),
+		fps: p.FPS, kbps: p.BitrateKbps, autoKbps: r.BitrateKbps == 0, ctx: ctx, cancel: cancel, events: make(chan message, eventBacklog), done: make(chan struct{}),
 		queue: make(chan outgoing, queuePackets), state: "connecting", keys: map[string]input.Key{}, buttons: map[input.Button]bool{}}
 	s.lastInput = s.started
 	go s.inputWorker()
@@ -459,7 +460,7 @@ func button(b int) (input.Button, bool) {
 
 // point clamps a position to the viewed display.
 func (s *session) point(x, y int) input.Point {
-	d := s.st.display
+	d := s.st.area()
 	return input.Point{X: min(max(x, d.X), d.X+d.W-1), Y: min(max(y, d.Y), d.Y+d.H-1)}
 }
 
